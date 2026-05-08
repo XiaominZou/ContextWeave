@@ -44,6 +44,51 @@ describe("OpenCodeAdapter createRun()", () => {
     expect(rendered).not.toContain("\nThis is a verbose summary block that should be compacted when rendered for prompt injection because it is only summary-only context.\n");
   });
 
+  test("renders context snapshot v2 as layered prompt text", () => {
+    const rendered = renderSnapshotToPromptText({
+      version: "2",
+      snapshotId: "ctx_v2_test",
+      turnId: "turn_1",
+      workingStateId: "wstate_1",
+      generatedAt: new Date().toISOString(),
+      hardSections: [
+        { id: "h1", kind: "system", title: "Current Intent", content: "Fix refresh token flow", sourceRef: "intent_1", tokenEstimate: 4 },
+      ],
+      recentRawBlocks: [
+        { id: "r1", kind: "message", title: "user-pivot", content: "Fix refresh token first.", sourceRef: "raw_1", tokenEstimate: 4 },
+      ],
+      sessionExpandedBlocks: [
+        {
+          id: "s1",
+          kind: "message",
+          title: "Evidence: constraint",
+          content: "bash: AssertionError: duplicate tags should return 422",
+          sourceRef: "evid_1",
+          tokenEstimate: 12,
+          metadata: { retentionAction: "summary-only" },
+        },
+      ],
+      foldedLongRangeBlocks: [
+        { id: "l1", kind: "message", title: "Folded Long Range", content: "Earlier auth debugging ruled out login entrypoints.", sourceRef: "lfold_1", tokenEstimate: 10 },
+      ],
+      droppedBlockRefs: [],
+      tokenUsage: {
+        hardSections: 4,
+        recentRaw: 4,
+        sessionExpanded: 12,
+        foldedLongRange: 10,
+        total: 30,
+      },
+    });
+
+    expect(rendered).toContain("[CURRENT INTENT]");
+    expect(rendered).toContain("[RECENT RAW]");
+    expect(rendered).toContain("[SESSION-EXPANDED CONTEXT]");
+    expect(rendered).toContain("[FOLDED LONG-RANGE CONTEXT]");
+    expect(rendered).toContain("[message] Evidence: constraint");
+    expect(rendered).toContain("Earlier auth debugging ruled out login entrypoints.");
+  });
+
   test("spawns a CLI process and normalizes streamed JSON lines", async () => {
     const adapter = new OpenCodeAdapter({
       binaryPath: process.execPath,

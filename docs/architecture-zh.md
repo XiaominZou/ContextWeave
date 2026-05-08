@@ -481,42 +481,51 @@ policy 表示平台“想做什么”，adapter capability support 表示 runtim
 
 ## 8. OpenCode 集成现状
 
-OpenCode 目前是仓库里最完整的一条真实 adapter 路径。
+> Current direction: OpenCode mainline is transparent context ownership through plugin/daemon or `OpenCodePlatformHost`.
+> `OpenCodeAdapter` / `opencode run --format json` is retained only as CLI fallback, smoke-test path, contract-test path, and benchmark baseline.
 
-### 8.1 CLI Adapter
+OpenCode 目前有三条路径：plugin + daemon 是普通 OpenCode 会话主线，`OpenCodePlatformHost` 是平台托管执行主线，`OpenCodeAdapter` 是 CLI fallback。
+
+### 8.1 Plugin + Daemon
 
 实现：
 
-- [opencode-adapter.ts](/E:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-adapter.ts)
+- [ctx-platform-plugin.mjs](/E:/vibecoding/sdk/V1/plugins/opencode/ctx-platform-plugin.mjs)
+- [opencode-platform-daemon.mjs](/E:/vibecoding/sdk/V1/scripts/opencode-platform-daemon.mjs)
 
 特点：
 
-- 通过子进程执行 `opencode run --format json`
-- 从 stdout 按行读取 JSON 事件
-- 将 OpenCode 事件映射为平台 canonical event
+- OpenCode 仍然是用户入口
+- plugin 在 `chat.message` 和 `experimental.chat.system.transform` hook 中调用本地 daemon
+- daemon 通过 `buildSystemContextForCall()` 生成平台上下文并注入 system prompt
 
-### 8.2 Host Adapter
+### 8.2 Platform Host
 
 实现：
 
+- [opencode-platform-host.ts](/E:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-platform-host.ts)
 - [opencode-host-adapter.ts](/E:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-host-adapter.ts)
 
 特点：
 
-- 启动 `opencode serve`
-- 通过 HTTP API 创建 session / 发送消息 / 轮询状态
-- 比 CLI 模式更接近透明运行时接管
+- 使用 `platform.runtime.bridge.prepareRun() / ingestEvent() / finalizeRun()`
+- 启动或驱动 OpenCode server/API 执行
+- 这是推荐的程序化 OpenCode 路径
 
-### 8.3 统一 Context 渲染
+### 8.3 CLI Adapter Fallback
 
 实现：
 
+- [opencode-adapter.ts](/E:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-adapter.ts)
 - [context-render.ts](/E:/vibecoding/sdk/V1/packages/adapter-opencode/src/context-render.ts)
 
 作用：
 
-- CLI 与 host 两条 OpenCode 路径共享同一份 snapshot 渲染逻辑
-- 保证 `summary-only` / `expand` 的行为一致
+- 执行 `opencode run --format json`
+- 从 stdout 按行读取 JSON 事件
+- 将 OpenCode 事件映射为平台 canonical event
+- 保留给兼容、smoke test、contract test 和 benchmark baseline
+- 不是 OpenCode 产品主线
 
 ### 8.4 Usage Accounting
 
@@ -687,7 +696,9 @@ raw event blobs             -> object store
 
 ### 12.3 V1.2 / 当前扩展
 
-- `adapter-opencode`
+- OpenCode plugin + daemon transparent path
+- OpenCodePlatformHost / platform runtime bridge path
+- `adapter-opencode` CLI fallback
 - CLI extension events
 - cache-aware usage accounting
 - real benchmark / warm benchmark runner
@@ -716,9 +727,10 @@ raw event blobs             -> object store
 2. [run-runtime.ts](/E:/vibecoding/sdk/V1/packages/client/src/internal/run-runtime.ts)
 3. [memory-context-snapshot.ts](/E:/vibecoding/sdk/V1/packages/client/src/internal/memory-context-snapshot.ts)
 4. [session-graph.ts](/E:/vibecoding/sdk/V1/packages/client/src/internal/session-graph.ts)
-5. [opencode-adapter.ts](/E:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-adapter.ts)
-6. [opencode-host-adapter.ts](/E:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-host-adapter.ts)
-7. [opencode-real-benchmark.ts](/E:/vibecoding/sdk/V1/packages/benchmark/src/runner/opencode-real-benchmark.ts)
-8. [opencode-warm-benchmark.ts](/E:/vibecoding/sdk/V1/packages/benchmark/src/runner/opencode-warm-benchmark.ts)
+5. [opencode-platform-daemon.mjs](/E:/vibecoding/sdk/V1/scripts/opencode-platform-daemon.mjs)
+6. [opencode-platform-host.ts](/E:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-platform-host.ts)
+7. [opencode-adapter.ts](/E:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-adapter.ts)
+8. [opencode-real-benchmark.ts](/E:/vibecoding/sdk/V1/packages/benchmark/src/runner/opencode-real-benchmark.ts)
+9. [opencode-warm-benchmark.ts](/E:/vibecoding/sdk/V1/packages/benchmark/src/runner/opencode-warm-benchmark.ts)
 
 读完这几层，基本就能把“平台控制面”和“agent 执行面”的边界看清楚。

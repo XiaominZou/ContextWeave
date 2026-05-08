@@ -26,7 +26,7 @@
                     "openclaw:daemon:raw":  "node --experimental-strip-types --loader ./scripts/ctx-node-loader.mjs scripts/openclaw-platform-daemon.mjs",
                     "openclaw:agent":  "node scripts/openclaw-project-agent.mjs",
                     "openclaw:install-plugin":  "node scripts/install-openclaw-plugin.mjs",
-                    "opencode:daemon":  "node scripts/opencode-platform-daemon.mjs",
+                    "opencode:daemon":  "node --experimental-strip-types --loader ./scripts/ctx-node-loader.mjs scripts/opencode-platform-daemon.mjs",
                     "opencode:install-plugin":  "node scripts/install-opencode-plugin.mjs"
                 },
     "devDependencies":  {

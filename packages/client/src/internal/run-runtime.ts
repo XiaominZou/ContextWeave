@@ -12,7 +12,12 @@ import { maybeCaptureArtifactsFromToolResult } from "./artifact-capture";
 import { asSerializedError, mustFind, throwPlatformError } from "./errors";
 import { nextId } from "./ids";
 import { extractRunExperienceMemory } from "./memory-extraction";
-import { buildRunDerivedContext, RUN_SUMMARY_METADATA_KEY, TOOL_CALL_REFS_METADATA_KEY } from "./run-derived-context";
+import {
+  buildRunDerivedContext,
+  EVIDENCE_REFS_METADATA_KEY,
+  RUN_SUMMARY_METADATA_KEY,
+  TOOL_CALL_REFS_METADATA_KEY,
+} from "./run-derived-context";
 import { applyRunNativeMirror } from "./run-native-mirror";
 import { buildRunGraphIndex, RUN_GRAPH_INDEX_METADATA_KEY } from "./session-graph";
 import { applyNativeTaskMirror, maybeBuildNativeTaskMirror } from "./task-native-mirror";
@@ -420,6 +425,7 @@ async function persistRunDerivedContext(input: {
         ...current.metadata,
         [RUN_SUMMARY_METADATA_KEY]: derived.runSummary,
         [TOOL_CALL_REFS_METADATA_KEY]: derived.toolCallRefs,
+        [EVIDENCE_REFS_METADATA_KEY]: derived.evidenceRefs,
         [RUN_GRAPH_INDEX_METADATA_KEY]: buildRunGraphIndex({
           run: current,
           runSummary: derived.runSummary,

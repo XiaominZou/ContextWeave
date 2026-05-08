@@ -540,16 +540,19 @@ Architecture fit:
 
 ### 8.3 OpenCode
 
-Current bootstrap fit:
+Current integration fit:
 
-- CLI-process black-box adapter for baseline lifecycle validation
+- plugin + daemon is the mainline for normal OpenCode sessions
+- `OpenCodePlatformHost` is the mainline for platform-hosted OpenCode execution through `platform.runtime.bridge`
+- CLI-process `OpenCodeAdapter` remains a fallback for baseline lifecycle validation, fixtures, contract tests, and benchmarks
 - own raw event fixtures and own contract tests
 - should not reuse Claude Code fixtures blindly
 
 Target transparent-fit judgment:
 
-- likely not solvable by prompt injection or tool exposure alone
-- likely requires `server-host` integration or a source-level patch/fork if the product goal is transparent context ownership
+- not solved by black-box prompt injection or tool exposure alone
+- server-host and hook/daemon integration are the current Phase 1 transparent context-plane paths
+- source-level patch/fork remains a possible Phase 2 if strict native state replacement becomes necessary
 - should now be evaluated using the decision framework in [Transparent Runtime Integration](/e:/vibecoding/sdk/V1/docs/transparent-runtime-integration.md)
 
 

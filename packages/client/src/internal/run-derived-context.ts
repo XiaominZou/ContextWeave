@@ -3,6 +3,7 @@ import { extractArtifactIds } from "./artifact-records";
 
 export const RUN_SUMMARY_METADATA_KEY = "platformRunSummary";
 export const TOOL_CALL_REFS_METADATA_KEY = "platformToolCallRefs";
+export const EVIDENCE_REFS_METADATA_KEY = "platformEvidenceRefs";
 
 export interface RepairStateV1 {
   version: "1";
@@ -44,9 +45,26 @@ export interface ToolCallRefV1 {
   resultEventId?: string;
 }
 
+export interface EvidenceRefV1 {
+  version: "1";
+  id: string;
+  kind: "failure" | "constraint" | "artifact";
+  subject: string;
+  claim: string;
+  sourceRunId: string;
+  sourceEventIds: string[];
+  sourceToolName?: string;
+  confidence: number;
+  generatedAt: string;
+  invalidatedAt?: string;
+  supersedes?: string[];
+  supersededBy?: string;
+}
+
 export interface RunDerivedContextV1 {
   runSummary: RunSummaryV1;
   toolCallRefs: ToolCallRefV1[];
+  evidenceRefs: EvidenceRefV1[];
 }
 
 export function buildRunDerivedContext(input: {
@@ -99,6 +117,13 @@ export function buildRunDerivedContext(input: {
   const commandPreviews = collectCommandPreviews(toolCalls);
   const repairStateMatch = collectRepairState(toolCalls, toolResults);
   const failureHints = collectFailureHints(toolCalls, toolResults, repairStateMatch?.sourceCallId);
+  const evidenceRefs = buildEvidenceRefs({
+    run: input.run,
+    toolCallRefs,
+    repairState: repairStateMatch?.repairState,
+    toolCalls,
+    toolResults,
+  });
 
   const assistantOutputPreview = truncate(joinAssistantOutput(assistantChunks), 240);
   return {
@@ -132,6 +157,7 @@ export function buildRunDerivedContext(input: {
       }),
     },
     toolCallRefs,
+    evidenceRefs,
   };
 }
 
@@ -216,6 +242,71 @@ function buildToolCallSummaryText(input: {
 function buildInputSignature(toolName: string, input: unknown): string {
   const serialized = stableSerialize(input);
   return `${toolName}:${truncate(serialized, 100)}`;
+}
+
+function buildEvidenceRefs(input: {
+  run: Run;
+  toolCallRefs: ToolCallRefV1[];
+  repairState?: RepairStateV1;
+  toolCalls: Map<string, AgentEventEnvelope<{ callId: string; name: string; input: unknown }>>;
+  toolResults: Map<string, AgentEventEnvelope<{ callId: string; output: unknown; isError?: boolean }>>;
+}): EvidenceRefV1[] {
+  const generatedAt = new Date().toISOString();
+  const evidence: EvidenceRefV1[] = [];
+
+  for (const toolRef of input.toolCallRefs) {
+    if (toolRef.isError) {
+      evidence.push({
+        version: "1",
+        id: `evid_${toolRef.callId}_failure`,
+        kind: "failure",
+        subject: toolRef.toolName,
+        claim: toolRef.resultPreview || toolRef.summaryText,
+        sourceRunId: input.run.id,
+        sourceEventIds: [toolRef.callEventId, ...(toolRef.resultEventId ? [toolRef.resultEventId] : [])],
+        sourceToolName: toolRef.toolName,
+        confidence: 0.9,
+        generatedAt,
+      });
+    }
+
+    if (toolRef.hasArtifact) {
+      evidence.push({
+        version: "1",
+        id: `evid_${toolRef.callId}_artifact`,
+        kind: "artifact",
+        subject: toolRef.toolName,
+        claim: toolRef.artifactIds.join(", "),
+        sourceRunId: input.run.id,
+        sourceEventIds: [toolRef.callEventId, ...(toolRef.resultEventId ? [toolRef.resultEventId] : [])],
+        sourceToolName: toolRef.toolName,
+        confidence: 0.85,
+        generatedAt,
+      });
+    }
+  }
+
+  if (input.repairState?.unresolvedConstraints?.length) {
+    const sourceCallId = [...input.toolCalls.keys()].find((callId) => {
+      const result = input.toolResults.get(callId);
+      return Boolean(result && (readBoolean(result.payload, "isError") ?? false));
+    });
+    const sourceToolName = sourceCallId ? readString(input.toolCalls.get(sourceCallId)?.payload, "name") : undefined;
+    evidence.push({
+      version: "1",
+      id: `evid_${input.run.id}_constraint`,
+      kind: "constraint",
+      subject: sourceToolName ?? "repair-state",
+      claim: input.repairState.unresolvedConstraints.join(" | "),
+      sourceRunId: input.run.id,
+      sourceEventIds: sourceCallId ? [sourceCallId] : [],
+      sourceToolName,
+      confidence: 0.88,
+      generatedAt,
+    });
+  }
+
+  return evidence;
 }
 
 function stableSerialize(value: unknown): string {

@@ -1,0 +1,4 @@
+{"ts":"2026-04-21T08:56:14.050Z","hook":"chat.message","sessionID":"ses_250bee295ffeENc5o08puf4A30","model":null,"text":"\"List the top-level files in the current directory, then read package.json and tell me the package name.\"\n"}
+{"ts":"2026-04-21T08:56:14.224Z","hook":"experimental.chat.system.transform","sessionID":"ses_250bee295ffeENc5o08puf4A30","model":"gpt-5-nano","systemCountBefore":1}
+{"ts":"2026-04-21T08:56:16.678Z","hook":"experimental.chat.system.transform","sessionID":"ses_250bee295ffeENc5o08puf4A30","model":"minimax-m2.5-free","systemCountBefore":1}
+{"ts":"2026-04-21T08:56:51.801Z","hook":"experimental.chat.system.transform","sessionID":"ses_250bee295ffeENc5o08puf4A30","model":"minimax-m2.5-free","systemCountBefore":1}

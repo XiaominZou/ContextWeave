@@ -3,8 +3,11 @@ import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
 import type { AgentEventEnvelope } from "@ctx/core";
 import type {
+  AdapterCapabilities,
+  AdapterPayload,
   AdapterRunHandle,
   AdapterRunInput,
+  AgentAdapter,
   CliAdapterPayload,
   McpServerConfig,
   RenderContextInput,
@@ -29,6 +32,42 @@ export const OPENCODE_HOST_RUNTIME_CAPABILITIES = {
     artifacts: "observe-only",
   },
 } as const;
+
+export class OpenCodeHostAdapter implements AgentAdapter {
+  readonly name = OPENCODE_HOST_RUNTIME_NAME;
+  readonly version = OPENCODE_HOST_RUNTIME_VERSION;
+  readonly invocationMode = "cli-process" as const;
+
+  readonly capabilities: AdapterCapabilities = {
+    invocationMode: "cli-process",
+    streaming: true,
+    toolCalls: true,
+    checkpoints: false,
+    resume: false,
+    interrupt: true,
+    nativeMcp: true,
+    capabilitySupport: {
+      context: "intercept",
+      memory: "intercept",
+      tasks: "intercept",
+      artifacts: "observe-only",
+    },
+  };
+
+  constructor(private readonly options: OpenCodeHostAdapterOptions = {}) {}
+
+  async renderContext(input: RenderContextInput): Promise<AdapterPayload> {
+    return renderOpenCodeHostPayload(this.options, input);
+  }
+
+  async createRun(input: AdapterRunInput): Promise<AdapterRunHandle> {
+    return createOpenCodeHostRun(this.options, input);
+  }
+
+  normalizeEvent(rawEvent: unknown): AgentEventEnvelope | null {
+    return normalizeOpenCodeHostEvent(rawEvent);
+  }
+}
 
 /**
  * @deprecated Prefer OpenCodePlatformHost for the supported `opencode -> platform.runtime.bridge` path.
