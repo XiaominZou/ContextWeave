@@ -13,16 +13,17 @@ It is designed to sit between business code and agent runtimes such as Claude Co
 - `artifacts: observe | capture-store`
 - Run summaries, task summaries, session summaries, and minimal graph-aware pruning
 - Session preload, post-run extraction, task/session consolidation
-- Tool-bridge MCP path for memory and platform task tools
+- OpenCode transparent plugin/daemon path for normal OpenCode sessions
+- Tool-bridge MCP path for memory and platform task tools as a supplemental path
 - Canonical checkpoint / resume round-trip
-- OpenCode adapter contract coverage and smoke path
+- OpenCode CLI adapter contract coverage and smoke path as a fallback/baseline
 
 ## Repository Layout
 
 - `packages/core`: canonical types, policy validation, event schemas, memory contracts
 - `packages/client`: business-facing SDK and platform runtime
 - `packages/adapter-kit`: adapter contracts, tool bridges, contract helpers
-- `packages/adapter-opencode`: OpenCode adapter
+- `packages/adapter-opencode`: OpenCode transparent host helpers plus CLI fallback adapter
 - `packages/testing`: in-memory store, in-memory memory subsystem, mock adapter
 - `docs`: architecture and detailed design documents
 
@@ -86,6 +87,7 @@ The demo in [context-platform-demo.test.ts](/e:/vibecoding/sdk/V1/packages/clien
 
 The core platform loop is in place. The next layer is productization and deeper runtime integration:
 
-- richer CLI hook integration for native task mirroring
+- make the OpenCode transparent plugin/daemon and platform-host paths the default integration story
+- keep the `opencode run` CLI adapter as a compatibility fallback and benchmark baseline
 - stronger persisted graph/query infrastructure
 - richer artifact blob capture and external storage

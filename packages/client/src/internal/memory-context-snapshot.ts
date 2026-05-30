@@ -10,6 +10,16 @@ import type {
 } from "@ctx/core";
 import type { MemoryAPI, PlatformStore } from "../contracts";
 import { nextId } from "./ids";
+import type {
+  ContextSnapshotV2,
+  ExpandedSessionSliceV1,
+  LaneBudgetPolicyV1,
+  LongRangeFoldSnapshotV1,
+  RecentRawSpanV1,
+  SystemContextEvidenceRefV1,
+  TurnContextV1,
+  WorkingStateV1,
+} from "./system-context-types";
 import {
   readSessionGraphIndex,
   readTaskGraphIndex,
@@ -23,6 +33,12 @@ const DEFAULT_MEMORY_RESULT_LIMIT = 5;
 const DEFAULT_RUN_SUMMARY_LIMIT = 3;
 const DEFAULT_CONTEXT_TOKEN_BUDGET = 900;
 const SUMMARY_ONLY_PROMPT_TOKEN_BUDGET = 64;
+const DEFAULT_CONTEXT_V2_TOTAL_BUDGET = 100_000;
+const DEFAULT_CONTEXT_V2_LANE_POLICIES = {
+  recentRaw: { lane: "recent-raw", minBudget: 12_000, targetBudget: 25_000, maxBudget: 30_000, borrowPriority: 3 },
+  sessionExpanded: { lane: "session-expanded", minBudget: 20_000, targetBudget: 42_000, maxBudget: 55_000, borrowPriority: 2 },
+  foldedLongRange: { lane: "folded-long-range", minBudget: 6_000, targetBudget: 15_000, maxBudget: 25_000, borrowPriority: 1 },
+} satisfies Record<string, LaneBudgetPolicyV1>;
 
 interface ContextCollectorInput {
   run: Run;
@@ -84,6 +100,332 @@ export async function buildContextSnapshot(input: ContextCollectorInput): Promis
     },
     createdAt,
   };
+}
+
+export async function buildContextSnapshotV2FromSources(input: {
+  turn: TurnContextV1;
+  workingState: WorkingStateV1;
+  recentRaw: RecentRawSpanV1[];
+  expandedSlices: ExpandedSessionSliceV1[];
+  longRangeFolds: LongRangeFoldSnapshotV1[];
+  evidenceRefs: SystemContextEvidenceRefV1[];
+}): Promise<ContextSnapshotV2> {
+  const hardSections = buildHardSectionBlocks(input.workingState);
+
+  const recentRawBlocks: ContextBlock[] = input.recentRaw.map((span) => ({
+    id: nextId("ctxblk"),
+    kind: "message",
+    title: span.kind,
+    content: span.summaryText ?? "",
+    sourceRef: span.id,
+    tokenEstimate: span.tokenEstimate,
+    metadata: {
+      lane: "recent-raw",
+      inclusionReason: "recent raw span preserved for continuity",
+    },
+  }));
+
+  const sessionExpandedBlocks: ContextBlock[] = input.expandedSlices.map((slice) => ({
+    id: nextId("ctxblk"),
+    kind: "message",
+    title: "Session Expanded",
+    content: slice.summaryText,
+    sourceRef: slice.id,
+    tokenEstimate: estimateTokens(slice.summaryText),
+    metadata: {
+      lane: "session-expanded",
+      inclusionReason: "session-relevant expanded slice",
+    },
+  }));
+  const referencedEvidence = input.evidenceRefs.filter((evidence) =>
+    input.expandedSlices.some((slice) => slice.evidenceRefs.includes(evidence.id))
+  );
+  sessionExpandedBlocks.push(
+    ...referencedEvidence.map((evidence) => ({
+      id: nextId("ctxblk"),
+      kind: "message" as const,
+      title: `Evidence: ${evidence.kind}`,
+      content: `${evidence.subject}: ${evidence.claim}`,
+      sourceRef: evidence.id,
+      tokenEstimate: estimateTokens(`${evidence.subject}: ${evidence.claim}`),
+      metadata: {
+        lane: "session-expanded",
+        inclusionReason: "active evidence selected into session-expanded context",
+      },
+    })),
+  );
+
+  const foldedLongRangeBlocks: ContextBlock[] = input.longRangeFolds
+    .filter((fold) => !fold.invalidatedAt && !fold.supersededBy)
+    .map((fold) => ({
+    id: nextId("ctxblk"),
+    kind: "message",
+    title: "Folded Long Range",
+    content: fold.foldedSummary,
+    sourceRef: fold.id,
+    tokenEstimate: estimateTokens(fold.foldedSummary),
+    metadata: {
+      lane: "folded-long-range",
+      inclusionReason: "u-fold long-range snapshot",
+      retentionAction: "summary-only",
+    },
+  }));
+
+  const budgeted = applyContextSnapshotV2Budget({
+    hardSections,
+    recentRawBlocks,
+    sessionExpandedBlocks,
+    foldedLongRangeBlocks,
+    totalBudget: DEFAULT_CONTEXT_V2_TOTAL_BUDGET,
+  });
+
+  return {
+    version: "2",
+    snapshotId: nextId("ctxv2"),
+    turnId: input.turn.turnId,
+    workingStateId: input.workingState.id,
+    generatedAt: new Date().toISOString(),
+    hardSections: budgeted.hardSections,
+    recentRawBlocks: budgeted.recentRawBlocks,
+    sessionExpandedBlocks: budgeted.sessionExpandedBlocks,
+    foldedLongRangeBlocks: budgeted.foldedLongRangeBlocks,
+    droppedBlockRefs: budgeted.droppedBlockRefs,
+    tokenUsage: budgeted.tokenUsage,
+  };
+}
+
+function buildHardSectionBlocks(workingState: WorkingStateV1): ContextBlock[] {
+  const blocks: ContextBlock[] = [
+    {
+      id: nextId("ctxblk"),
+      kind: "system",
+      title: "Current Intent",
+      content: workingState.currentIntent.userGoal,
+      sourceRef: workingState.id,
+      tokenEstimate: estimateTokens(workingState.currentIntent.userGoal),
+      metadata: {
+        lane: "hard-section",
+        inclusionReason: "current working intent",
+      },
+    },
+  ];
+
+  const activeConstraints = workingState.activeConstraints
+    .slice(-3)
+    .map((item) => item.text);
+  if (activeConstraints.length) {
+    const content = activeConstraints.join("\n");
+    blocks.push({
+      id: nextId("ctxblk"),
+      kind: "system",
+      title: "Active Constraints",
+      content,
+      sourceRef: workingState.id,
+      tokenEstimate: estimateTokens(content),
+      metadata: {
+        lane: "hard-section",
+        inclusionReason: "active constraints from working state",
+      },
+    });
+  }
+
+  const openQuestions = workingState.openQuestions
+    .slice(-3)
+    .map((item) => item.text);
+  if (openQuestions.length) {
+    const content = openQuestions.join("\n");
+    blocks.push({
+      id: nextId("ctxblk"),
+      kind: "system",
+      title: "Open Questions",
+      content,
+      sourceRef: workingState.id,
+      tokenEstimate: estimateTokens(content),
+      metadata: {
+        lane: "hard-section",
+        inclusionReason: "active failure hints and open questions",
+      },
+    });
+  }
+
+  const workingSetLines = buildWorkingSetLines(workingState);
+  if (workingSetLines.length) {
+    const content = workingSetLines.join("\n");
+    blocks.push({
+      id: nextId("ctxblk"),
+      kind: "system",
+      title: "Working Set",
+      content,
+      sourceRef: workingState.id,
+      tokenEstimate: estimateTokens(content),
+      metadata: {
+        lane: "hard-section",
+        inclusionReason: "active working set inferred from recent observations",
+      },
+    });
+  }
+
+  return blocks;
+}
+
+function buildWorkingSetLines(workingState: WorkingStateV1): string[] {
+  const filePaths = workingState.workingSet.filePaths.slice(-4).map((entry) => entry.path);
+  const moduleHints = workingState.workingSet.moduleHints.slice(-4).map((entry) => entry.name);
+  const artifactIds = workingState.workingSet.artifactIds.slice(-3).map((entry) => entry.id);
+  return [
+    filePaths.length ? `Files: ${filePaths.join(", ")}` : undefined,
+    moduleHints.length ? `Modules: ${moduleHints.join(", ")}` : undefined,
+    artifactIds.length ? `Artifacts: ${artifactIds.join(", ")}` : undefined,
+  ].filter((value): value is string => Boolean(value));
+}
+
+function applyContextSnapshotV2Budget(input: {
+  hardSections: ContextBlock[];
+  recentRawBlocks: ContextBlock[];
+  sessionExpandedBlocks: ContextBlock[];
+  foldedLongRangeBlocks: ContextBlock[];
+  totalBudget: number;
+}): {
+  hardSections: ContextBlock[];
+  recentRawBlocks: ContextBlock[];
+  sessionExpandedBlocks: ContextBlock[];
+  foldedLongRangeBlocks: ContextBlock[];
+  droppedBlockRefs: string[];
+  tokenUsage: ContextSnapshotV2["tokenUsage"];
+} {
+  const hardSections = input.hardSections;
+  const hardSectionTokens = hardSections.reduce((sum, block) => sum + estimatePromptTokens(block), 0);
+  const droppedBlockRefs: string[] = [];
+
+  const recentRawSelection = selectBlocksWithinBudget(input.recentRawBlocks, DEFAULT_CONTEXT_V2_LANE_POLICIES.recentRaw.targetBudget);
+  const sessionExpandedSelection = selectBlocksWithinBudget(
+    input.sessionExpandedBlocks,
+    DEFAULT_CONTEXT_V2_LANE_POLICIES.sessionExpanded.targetBudget,
+  );
+  const foldedLongRangeSelection = selectBlocksWithinBudget(
+    input.foldedLongRangeBlocks,
+    DEFAULT_CONTEXT_V2_LANE_POLICIES.foldedLongRange.targetBudget,
+  );
+
+  let recentRawBlocks = recentRawSelection.included;
+  let sessionExpandedBlocks = sessionExpandedSelection.included;
+  let foldedLongRangeBlocks = foldedLongRangeSelection.included;
+  let remainingBudget = Math.max(
+    0,
+    input.totalBudget -
+      hardSectionTokens -
+      recentRawSelection.usedTokens -
+      sessionExpandedSelection.usedTokens -
+      foldedLongRangeSelection.usedTokens,
+  );
+
+  const laneBorrowPlan = [
+    {
+      lane: DEFAULT_CONTEXT_V2_LANE_POLICIES.recentRaw,
+      selection: recentRawSelection,
+      assign: (blocks: ContextBlock[]) => {
+        recentRawBlocks = blocks;
+      },
+    },
+    {
+      lane: DEFAULT_CONTEXT_V2_LANE_POLICIES.sessionExpanded,
+      selection: sessionExpandedSelection,
+      assign: (blocks: ContextBlock[]) => {
+        sessionExpandedBlocks = blocks;
+      },
+    },
+    {
+      lane: DEFAULT_CONTEXT_V2_LANE_POLICIES.foldedLongRange,
+      selection: foldedLongRangeSelection,
+      assign: (blocks: ContextBlock[]) => {
+        foldedLongRangeBlocks = blocks;
+      },
+    },
+  ].sort((left, right) => right.lane.borrowPriority - left.lane.borrowPriority);
+
+  for (const entry of laneBorrowPlan) {
+    const borrowed = borrowLaneOverflow(entry.selection, entry.lane.maxBudget, remainingBudget);
+    entry.assign(borrowed.included);
+    remainingBudget -= borrowed.addedTokens;
+    droppedBlockRefs.push(...borrowed.dropped.map((block) => block.sourceRef));
+  }
+
+  const tokenUsage = {
+    hardSections: hardSectionTokens,
+    recentRaw: recentRawBlocks.reduce((sum, block) => sum + estimatePromptTokens(block), 0),
+    sessionExpanded: sessionExpandedBlocks.reduce((sum, block) => sum + estimatePromptTokens(block), 0),
+    foldedLongRange: foldedLongRangeBlocks.reduce((sum, block) => sum + estimatePromptTokens(block), 0),
+    total: 0,
+  };
+  tokenUsage.total = tokenUsage.hardSections + tokenUsage.recentRaw + tokenUsage.sessionExpanded + tokenUsage.foldedLongRange;
+
+  return {
+    hardSections,
+    recentRawBlocks,
+    sessionExpandedBlocks,
+    foldedLongRangeBlocks,
+    droppedBlockRefs,
+    tokenUsage,
+  };
+}
+
+function selectBlocksWithinBudget(
+  blocks: ContextBlock[],
+  budget: number,
+): {
+  included: ContextBlock[];
+  overflow: ContextBlock[];
+  usedTokens: number;
+} {
+  const included: ContextBlock[] = [];
+  const overflow: ContextBlock[] = [];
+  let usedTokens = 0;
+
+  for (const block of blocks) {
+    const blockTokens = estimatePromptTokens(block);
+    if (usedTokens + blockTokens <= budget) {
+      included.push(block);
+      usedTokens += blockTokens;
+      continue;
+    }
+    overflow.push(block);
+  }
+
+  return { included, overflow, usedTokens };
+}
+
+function borrowLaneOverflow(
+  selection: {
+    included: ContextBlock[];
+    overflow: ContextBlock[];
+    usedTokens: number;
+  },
+  laneMaxBudget: number,
+  remainingBudget: number,
+): {
+  included: ContextBlock[];
+  addedTokens: number;
+  dropped: ContextBlock[];
+} {
+  const included = [...selection.included];
+  const dropped: ContextBlock[] = [];
+  let laneTokens = selection.usedTokens;
+  let addedTokens = 0;
+
+  for (const block of selection.overflow) {
+    const blockTokens = estimatePromptTokens(block);
+    const canFitLane = laneTokens + blockTokens <= laneMaxBudget;
+    const canFitTotal = addedTokens + blockTokens <= remainingBudget;
+    if (canFitLane && canFitTotal) {
+      included.push(block);
+      laneTokens += blockTokens;
+      addedTokens += blockTokens;
+      continue;
+    }
+    dropped.push(block);
+  }
+
+  return { included, addedTokens, dropped };
 }
 
 async function collectPreloadedMemoryBlocks(input: ContextCollectorInput): Promise<ContextBlock[]> {

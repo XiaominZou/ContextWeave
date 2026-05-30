@@ -3,47 +3,22 @@
 ## 1. Overall Architecture
 
 ```text
-+------------------+
-|   Business App   |
-+------------------+
-          |
-          v
-+------------------+
-|   @ctx/client    |
-|------------------|
-| - SessionAPI     |
-| - TaskAPI        |
-| - RunAPI         |
-| - EventAPI       |
-+------------------+
-          |
-          v
-+------------------------------+
-|       Platform Runtime       |
-|------------------------------|
-| - Policy Resolution          |
-| - Adapter Registry           |
-| - Platform Store             |
-| - Async Event Buffer         |
-| - Run Stream Processor       |
-+------------------------------+
-      |             |             \
-      |             |              \
-      v             v               v
-+-----------+  +-----------+  +------------------+
-| Adapters  |  |   Store   |  | Event Pipeline   |
-|-----------|  |-----------|  |------------------|
-| OpenCode  |  | Sessions  |  | normalizeEvent   |
-| Adapter   |  | Tasks     |  | validateEnvelope |
-+-----------+  | Runs      |  | appendEvent      |
-      |         | Events    |  | updateRunState   |
-      v         +-----------+  +------------------+
-+------------------+                    |
-|   OpenCode CLI   |                    v
-+------------------+          +-------------------+
-          |                   | RunHandle.stream  |
-          +------------------>+-------------------+
+User / Business App
+  |
+  +--> normal OpenCode session
+  |      -> OpenCode plugin hooks
+  |      -> platform daemon
+  |      -> system context before each model call
+  |
+  +--> platform-hosted run
+         -> @ctx/client / platform.runtime.bridge
+         -> OpenCodePlatformHost
+         -> OpenCode server API
 ```
+
+The platform remains the canonical owner of `Session`, `Task`, `Run`, memory, summaries, and derived context. OpenCode remains the user-facing agent runtime and execution plane.
+
+`OpenCodeAdapter` still exists, but it is no longer the primary integration story. It is the legacy black-box CLI path used for compatibility, smoke tests, contract coverage, and benchmark baselines.
 
 ## 2. Capability Boundary
 
@@ -52,16 +27,17 @@
 | Capability        | Current status                                               |
 +-------------------+--------------------------------------------------------------+
 | context           | native / inject / replace work                               |
+|                   | main OpenCode path injects through hooks or platform host     |
 +-------------------+--------------------------------------------------------------+
 | memory            | off / platform / tool-bridge work                            |
-|                   | platform => session preload + pre-run retrieval + extraction |
-|                   | tool-bridge => pure on-demand bridge, no auto retrieval      |
+|                   | platform => preload + retrieval + extraction + consolidation |
+|                   | tool-bridge => supplemental on-demand bridge                 |
 +-------------------+--------------------------------------------------------------+
 | tasks             | observe-native / mirror-native / platform-tools work          |
-|                   | mirror-native => native todo state mirrored into canonical Task |
+|                   | native OpenCode todo remains runtime-local mirror for now     |
 +-------------------+--------------------------------------------------------------+
-| artifacts         | observe / capture-store work                                 |
-|                   | capture-store => records artifacts from tool results         |
+| artifacts         | observe / capture-store work in platform core                 |
+|                   | OpenCode adapters still declare artifact capture observe-only |
 +-------------------+--------------------------------------------------------------+
 ```
 
@@ -73,161 +49,140 @@
 +---------------------------+--------------------------------------------------+
 | Canonical model           | Session / Task / Run / Event / MemoryRecordV1_1  |
 +---------------------------+--------------------------------------------------+
-| Runtime                   | RunAPI.start / RunHandle                         |
-|                           | interrupt / auto terminal state                  |
-|                           | event persistence / capability resolution        |
+| Runtime bridge            | prepareRun / ingestEvent / finalizeRun           |
+|                           | transparent checkpoint metadata                  |
+|                           | canonical run lifecycle around native runtime    |
 +---------------------------+--------------------------------------------------+
 | Context + memory          | buildContextSnapshot()                           |
+|                           | buildSystemContextForCall() for OpenCode hooks   |
 |                           | session-level preload cache                      |
 |                           | memory=platform retrieval + extraction           |
-|                           | task completion consolidation                    |
-|                           | session archive consolidation                    |
-|                           | automatic settled-session consolidation          |
-|                           | rule-based RunSummary + TaskSummary              |
-|                           | rule-based SessionSummary                        |
-|                           | ToolCallRef indexing                             |
-|                           | minimal run/task/session graph indexes           |
-|                           | graph-aware candidate pruning                    |
-|                           | collector-based context sources                  |
-|                           | artifact capture-store + artifact context blocks |
+|                           | task/session consolidation                       |
+|                           | run/task/session summaries                       |
+|                           | graph-aware pruning and u-fold long-range state  |
 +---------------------------+--------------------------------------------------+
-| Adapter boundary          | renderContext / createRun                        |
-|                           | normalizeEvent / capability decl                 |
-|                           | `OpenCodeAdapter` remains the black-box CLI path |
-|                           | `OpenCodeHostAdapter` is the new transparent-host prototype |
-|                           | tool-bridge exists but is not the target transparent path |
-+---------------------------+--------------------------------------------------+
-| Not implemented yet       | no real OpenCode host adapter smoke against the live server yet |
+| OpenCode integration      | plugin + daemon for normal OpenCode sessions     |
+|                           | OpenCodePlatformHost for platform-hosted runs    |
+|                           | OpenCodeAdapter as legacy CLI fallback           |
 +---------------------------+--------------------------------------------------+
 ```
 
-## 4. OpenCode Integration Sequence
+## 4. Primary OpenCode Path: Plugin + Daemon
+
+This is the direct-install path for normal OpenCode usage.
 
 ```text
-Business App
+OpenCode CLI / UI
   |
-  | runs.start()
+  | chat.message hook
   v
-+------------------+
-| Client Runtime   |
-+------------------+
-  | validate session/task
-  | save queued run
-  | resolve policy
-  | preload session profile memory if available
-  | build snapshot
-  | get adapter
-  v
-+------------------+
-| OpenCode Adapter |
-+------------------+
-  | renderContext()
-  | createRun()
-  v
-+------------------+
-| OpenCode CLI     |
-+------------------+
-  | stdout JSON lines
-  v
-+------------------+
-| Stream Processor |
-+------------------+
-  | normalizeEvent()
-  | assertValidEnvelope()
-  | appendEvent()
-  | update run state
-  v
-+------------------+
-| RunHandle.stream |
-+------------------+
+ctx-platform-plugin.mjs
   |
+  | POST /v1/chat/message
   v
-Business App
+opencode-platform-daemon.mjs
+  |
+  | store message/evidence/task signals
+  v
+platform system context service
+
+OpenCode before model call
+  |
+  | experimental.chat.system.transform hook
+  v
+ctx-platform-plugin.mjs
+  |
+  | POST /v1/context/system
+  v
+opencode-platform-daemon.mjs
+  |
+  | buildSystemContextForCall()
+  v
+OpenCode system prompt receives [CTX_PLATFORM] block
 ```
 
-## 5. OpenCode Event Mapping
+This path makes OpenCode the interaction shell and keeps platform context assembly behind the scenes.
+
+## 5. Platform-Hosted OpenCode Path
+
+This path is used when platform code starts and owns a canonical run, while OpenCode executes through its server/API surface.
 
 ```text
-+------------------------------+----------------------+
-| OpenCode raw event           | Platform event       |
-+------------------------------+----------------------+
-| step_start / step-start      | run.started          |
-| text                         | message.delta        |
-| tool_use / tool_call         | tool.call            |
-| tool_result                  | tool.result          |
-| step_finish / message_stop   | run.completed        |
-| error                        | run.failed           |
-+------------------------------+----------------------+
+Business App / benchmark
+  |
+  | OpenCodePlatformHost.startRun()
+  v
+platform.runtime.bridge.prepareRun()
+  |
+  | canonical run + context + tool bridge
+  v
+OpenCodePlatformHost
+  |
+  | opencode serve + session prompt(system, parts)
+  v
+OpenCode server/API
+  |
+  | native output/events
+  v
+platform.runtime.bridge.ingestEvent()
+  |
+  | normalize + append events + derive summaries
+  v
+platform.runtime.bridge.finalizeRun()
 ```
 
-## 6. Current Real Runtime Path
+This is the preferred programmatic OpenCode direction because it uses the transparent bridge lifecycle instead of treating OpenCode as a black-box process.
+
+## 6. Fallback OpenCode CLI Path
+
+`OpenCodeAdapter` still supports:
 
 ```text
-session preload + task + taskSummary + dependencyTaskSummaries + priorRunSummaries + sessionSummary + artifactBlocks + memoryHits
-                              |
-                              v
-                     buildContextSnapshot()
-                              |
-                              v
-                     OpenCodeAdapter.renderContext()
-                              |
-                              v
-                       opencode run --format json
-                              |
-                              v
-                          stdout JSON lines
-                              |
-                              v
-                        attachJsonLineReader()
-                              |
-                              v
-                         normalizeEvent()
-                              |
-                              v
-                       canonical event store
-                    /              |              \
-                   v               v               v
-           RunHandle stream    run state      async derived context
-                                              + extraction / summaries / graph-aware pruning
+client.runs.start()
+  -> buildContextSnapshot()
+  -> OpenCodeAdapter.renderContext()
+  -> opencode run --format json
+  -> stdout JSON lines
+  -> normalizeEvent()
+  -> canonical event store
 ```
+
+Keep this path for:
+
+- adapter contract tests
+- real smoke checks
+- baseline benchmark runs
+- compatibility when hooks/server-host are unavailable
+
+Do not present this path as the main OpenCode integration model.
 
 ## 7. Current Gaps
 
-The current repository has strong platform foundations, but CLI-agent transparent takeover is not done yet. See [Transparent Runtime Integration](/e:/vibecoding/sdk/V1/docs/transparent-runtime-integration.md).
-
+The platform has a clear transparent direction, but OpenCode is not a full native-state replacement yet.
 
 ```text
 +----------------------+------------------------------------------------------+
 | Implemented          | canonical run pipeline                               |
-|                      | context injection / replacement                      |
-|                      | session-level preload cache                          |
+|                      | transparent runtime bridge                           |
+|                      | OpenCode plugin + daemon context injection           |
+|                      | OpenCodePlatformHost using server/API surface        |
+|                      | legacy CLI adapter and smoke path                    |
 |                      | memory=platform retrieval + extraction               |
-|                      | memory=tool-bridge executor + MCP bridge             |
-|                      | task-level memory consolidation                      |
-|                      | session archive consolidation                        |
-|                      | automatic settled-session consolidation              |
-|                      | rule-based RunSummary + TaskSummary                  |
-|                      | rule-based SessionSummary                            |
-|                      | ToolCallRef indexing for error/artifact paths        |
-|                      | minimal run/task/session graph indexes               |
-|                      | graph-aware context pruning                          |
-|                      | collector-based context snapshot assembly            |
-|                      | artifact capture-store + experimental ArtifactAPI    |
-|                      | platform task tools + task bridge                     |
-|                      | canonical checkpoint / resume                         |
-|                      | real OpenCode adapter + smoke test                   |
+|                      | task/session summaries and graph-aware pruning       |
+|                      | tool bridge as supplemental helper                   |
 +----------------------+------------------------------------------------------+
-| Not implemented yet  | richer native task tree mirroring for CLI hooks         |
+| Not complete yet     | persisted production daemon store                    |
+|                      | full replacement of OpenCode native session storage  |
+|                      | full replacement of OpenCode native todo storage     |
+|                      | stable real-session validation across environments   |
+|                      | OpenCode artifact capture-store support              |
 +----------------------+------------------------------------------------------+
 ```
-
-
-
-
-
 
 ## 8. Adapter Support
 
 - [Adapter Support Matrix](/e:/vibecoding/sdk/V1/docs/adapter-support-matrix.md)
+- [OpenCode Direct Install](/e:/vibecoding/sdk/V1/docs/opencode-direct-install.md)
 - [OpenCode Transparent Integration Assessment](/e:/vibecoding/sdk/V1/docs/opencode-transparent-integration-assessment.md)
-- Current production-shaped adapter coverage is documented there; OpenCode is the most complete real adapter path in this repository today.
+
+The OpenCode mainline is transparent context ownership through plugin/daemon or platform-hosted bridge paths. The CLI adapter remains a useful fallback, not the target architecture.

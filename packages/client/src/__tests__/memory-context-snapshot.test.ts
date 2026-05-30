@@ -2,11 +2,12 @@ import { describe, expect, test, vi } from "vitest";
 
 import type { Artifact, CapabilityPolicy, Checkpoint, MemorySearchHit, MemorySearchResult, Run, Session, Task } from "@ctx/core";
 import type { MemoryAPI, PlatformStore } from "../contracts";
-import { buildContextSnapshot, maybeBuildRunContextSnapshot } from "../internal/memory-context-snapshot";
+import { buildContextSnapshot, buildContextSnapshotV2FromSources, maybeBuildRunContextSnapshot } from "../internal/memory-context-snapshot";
 import { SESSION_SUMMARY_METADATA_KEY } from "../internal/session-derived-context";
 import { RUN_SUMMARY_METADATA_KEY } from "../internal/run-derived-context";
 import { TASK_GRAPH_INDEX_METADATA_KEY, SESSION_GRAPH_INDEX_METADATA_KEY } from "../internal/session-graph";
 import { TASK_SUMMARY_METADATA_KEY } from "../internal/task-derived-context";
+import type { LongRangeFoldSnapshotV1, RecentRawSpanV1, TurnContextV1, WorkingStateV1 } from "../internal/system-context-types";
 
 function makeTask(overrides: Partial<Task> = {}): Task {
   const now = new Date().toISOString();
@@ -886,6 +887,92 @@ describe("context snapshot builder", () => {
     expect(snapshot.blocks.some((block) => block.metadata?.["sourceType"] === "task")).toBe(true);
     expect(snapshot.blocks.length).toBeLessThan(preloadHits.length + 1);
     expect(snapshot.tokenEstimate).toBeLessThanOrEqual(900);
+  });
+
+  test("context snapshot v2 applies lane budgets and prefers recent raw over long-range overflow", async () => {
+    const now = new Date().toISOString();
+    const turn: TurnContextV1 = {
+      version: "1",
+      turnId: "turn_v2",
+      workspaceId: "ws_1",
+      sessionId: "sess_1",
+      taskId: "task_1",
+      anchorUserMessageId: "msg_1",
+      status: "active",
+      refreshCount: 0,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const workingState: WorkingStateV1 = {
+      version: "1",
+      id: "wstate_v2",
+      generatedAt: now,
+      workspaceId: "ws_1",
+      sessionId: "sess_1",
+      taskId: "task_1",
+      turnId: "turn_v2",
+      currentIntent: {
+        userGoal: "Keep recent thread continuity while expanding relevant session context",
+        confidence: 0.9,
+        derivedFrom: ["msg_1"],
+      },
+      activeConstraints: [],
+      activeTodos: [],
+      suppressedTopics: [],
+      openQuestions: [],
+      workingSet: { filePaths: [], artifactIds: [], moduleHints: [] },
+      activeEvidenceRefs: [],
+      activeTaskIds: ["task_1"],
+      dependencyTaskIds: [],
+      recentFailureHints: [],
+    };
+    const recentRaw: RecentRawSpanV1[] = [
+      { id: "raw_1", kind: "user-pivot", eventIds: ["e1"], tokenEstimate: 14_000, summaryText: "recent-1" },
+      { id: "raw_2", kind: "handoff", eventIds: ["e2"], tokenEstimate: 14_000, summaryText: "recent-2" },
+      { id: "raw_3", kind: "execution", eventIds: ["e3"], tokenEstimate: 5_000, summaryText: "recent-3" },
+    ];
+    const expandedSlices = [1, 2, 3].map((index) => ({
+      version: "1" as const,
+      id: `slice_${index}`,
+      sessionId: "sess_1",
+      turnId: "turn_v2",
+      generatedAt: now,
+      sourceTaskIds: ["task_1"],
+      sourceRunIds: [`run_${index}`],
+      sourceSpanIds: [],
+      evidenceRefs: [],
+      decisionRefs: [],
+      reason: "intent-match" as const,
+      summaryText: "x".repeat(72_000),
+      selectedBlockRefs: [],
+    }));
+    const longRangeFolds: LongRangeFoldSnapshotV1[] = [1, 2, 3].map((index) => ({
+      version: "1",
+      id: `lfold_${index}`,
+      workspaceId: "ws_1",
+      sessionId: "sess_1",
+      taskId: "task_1",
+      generatedAt: now,
+      intentSummary: `Intent ${index}`,
+      foldedSummary: "z".repeat(48_000),
+      sourceBlockRefs: [`blk_${index}`],
+      sourceTurnIds: [`turn_${index}`],
+    }));
+
+    const snapshot = await buildContextSnapshotV2FromSources({
+      turn,
+      workingState,
+      recentRaw,
+      expandedSlices,
+      longRangeFolds,
+      evidenceRefs: [],
+    });
+
+    expect(snapshot.tokenUsage.total).toBeLessThanOrEqual(100_000);
+    expect(snapshot.recentRawBlocks.map((block) => block.sourceRef)).toEqual(["raw_1", "raw_3"]);
+    expect(snapshot.sessionExpandedBlocks.some((block) => block.sourceRef === "slice_3")).toBe(true);
+    expect(snapshot.foldedLongRangeBlocks.map((block) => block.sourceRef)).toEqual(["lfold_1", "lfold_2", "lfold_3"]);
+    expect(snapshot.droppedBlockRefs).toEqual(expect.arrayContaining(["raw_2"]));
   });
 });
 

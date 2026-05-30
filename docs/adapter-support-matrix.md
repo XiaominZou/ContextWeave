@@ -1,85 +1,103 @@
-﻿# Adapter Support Matrix
+# Adapter Support Matrix
 
-This document tracks how the current platform capability model maps onto each runtime adapter. It documents the current bootstrap adapter state, not the final transparent-takeover target architecture.
+This document tracks the current platform capability model by runtime path. For OpenCode, the mainline is transparent context ownership through hooks/daemon or platform-hosted bridge execution. The black-box CLI adapter remains available as a fallback and benchmark baseline.
 
 It should be read together with:
 
 - [Architecture](/e:/vibecoding/sdk/V1/docs/architecture.md)
 - [Current Code Architecture](/e:/vibecoding/sdk/V1/docs/current-code-architecture.md)
-- [SDK Design](/e:/vibecoding/sdk/V1/docs/context-platform-sdk-design.md)
+- [OpenCode Direct Install](/e:/vibecoding/sdk/V1/docs/opencode-direct-install.md)
 - [Transparent Runtime Integration](/e:/vibecoding/sdk/V1/docs/transparent-runtime-integration.md)
 
-## OpenCode
+## OpenCode Runtime Paths
 
-Current adapter sources:
+Current sources:
 
-- [opencode-adapter.ts](/e:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-adapter.ts)
-- [opencode-transparent-plugin.ts](/e:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-transparent-plugin.ts)
+- [ctx-platform-plugin.mjs](/e:/vibecoding/sdk/V1/plugins/opencode/ctx-platform-plugin.mjs)
+- [opencode-platform-daemon.mjs](/e:/vibecoding/sdk/V1/scripts/opencode-platform-daemon.mjs)
+- [opencode-platform-host.ts](/e:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-platform-host.ts)
 - [opencode-host-adapter.ts](/e:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-host-adapter.ts)
+- [opencode-adapter.ts](/e:/vibecoding/sdk/V1/packages/adapter-opencode/src/opencode-adapter.ts)
+
+### Path Matrix
+
+| Path | Role | Status | Notes |
+| --- | --- | --- | --- |
+| Plugin + daemon | Mainline for normal OpenCode sessions | active prototype | OpenCode stays user-facing. The plugin sends chat messages to the daemon and asks for system context before each model call. Daemon state is currently in-memory. |
+| `OpenCodePlatformHost` | Mainline for platform-hosted OpenCode runs | active prototype | Uses `platform.runtime.bridge.prepareRun/ingestEvent/finalizeRun` around OpenCode server/API execution. Preferred programmatic direction. |
+| `OpenCodeHostAdapter` | Compatibility host wrapper | compatibility | Kept around the host-backed implementation. Prefer `OpenCodePlatformHost` for new platform-hosted work. |
+| `OpenCodeAdapter` | Legacy black-box CLI fallback | supported fallback | Spawns `opencode run --format json`; useful for contract tests, real smoke checks, and benchmark baseline runs. Not the OpenCode product mainline. |
 
 ### Capability Matrix
 
-| Capability | Platform mode | OpenCode status | Notes |
+| Capability | Plugin + daemon | OpenCodePlatformHost | OpenCodeAdapter fallback |
 | --- | --- | --- | --- |
-| Context | `native` | supported | Platform does not inject context. |
-| Context | `inject` | prototype supported | `OpenCodeAdapter` now uses a per-run config overlay plus plugin hook to inject platform context through `experimental.chat.system.transform`. Fake integration passes; real CLI validation is currently blocked by a Bun/OpenCode plugin crash on this machine. |
-| Context | `replace` | prototype supported | Uses the same plugin-overlay path, but replaces the system list with the platform block. This is implemented at adapter level, but still needs stable real-CLI validation. |
-| Memory | `off` | supported | Observe-only baseline. |
-| Memory | `tool-bridge` | supplemental only | Tool bridges are not the target architecture for transparent takeover. |
-| Memory | `platform` | partial via context plane | Platform retrieval can feed the injected snapshot, but OpenCode is not yet platform-owned end-to-end for native memory/state. |
-| Tasks | `observe-native` | supported | Native task behavior is only observed. |
-| Tasks | `mirror-native` | supported | Platform runtime mirrors native todo-style tool results into canonical task metadata. |
-| Tasks | `platform-tools` | supplemental only | Platform task tools exist in the platform, but they do not constitute transparent OpenCode takeover. |
-| Artifacts | `observe` | supported | Artifact-like results can still be observed through normalized events. |
-| Artifacts | `capture-store` | not supported | Adapter declares `artifacts: observe-only`, so active capture-store behavior is not available on this adapter. |
-| Checkpoint | `checkpoint()` | not supported | No adapter-side checkpoint hook yet. |
-| Resume | `runs.resume()` | not supported | No adapter-side resume hook yet. |
+| Context `native` | supported | supported | supported |
+| Context `inject` | mainline via `experimental.chat.system.transform` | mainline via platform-prepared system prompt | fallback via temporary plugin overlay |
+| Context `replace` | supported by context mode env | supported by platform-prepared prompt shape | fallback via temporary plugin overlay |
+| Memory `off` | supported | supported | supported |
+| Memory `platform` | active through daemon context assembly | active through bridge context assembly | partial via injected snapshot |
+| Memory `tool-bridge` | supplemental | supplemental MCP registration | supplemental MCP wiring |
+| Tasks `observe-native` | supported | supported | supported |
+| Tasks `mirror-native` | basic message/task syncing | normalized event/task mirroring | todo-style event mirroring |
+| Tasks `platform-tools` | supplemental | supplemental bridge tools | supplemental MCP tools |
+| Artifacts `observe` | event-observable where exposed | event-observable where exposed | event-observable where exposed |
+| Artifacts `capture-store` | not full OpenCode support yet | not full OpenCode support yet | not supported; adapter declares observe-only |
+| Checkpoint | platform transparent metadata path | supported through bridge metadata | not adapter-supported |
+| Resume | platform transparent resume preparation | supported through bridge preparation | not adapter-supported |
 
-### Practical Validation Focus
+## Practical Validation Focus
 
-OpenCode is currently the best place to validate:
+Use the transparent paths to validate the mainline:
 
-- canonical run lifecycle through a real CLI process
+- plugin + daemon system-context injection during normal OpenCode sessions
+- `OpenCodePlatformHost` around `platform.runtime.bridge`
+- daemon turn anchoring, working state, long-range folds, and memory recall
+
+Keep the CLI adapter validation for fallback health:
+
+- canonical run lifecycle through `opencode run --format json`
 - raw-event normalization
-- transparent plugin-overlay context injection against fake CLI fixtures
-- the host-adapter prototype path against fake server fixtures
+- process integration and contract coverage
+- benchmark baseline comparisons
 
-OpenCode is not currently the right adapter to claim full success on:
+OpenCode is not yet complete for:
 
-- transparent session/task/memory ownership end-to-end
-- stable real-CLI plugin execution on this Windows machine
-- `artifacts=capture-store`
-- `checkpoint / resume`
+- replacing native OpenCode session/message/todo persistence
+- stable persisted daemon state
+- strict end-to-end native task ownership
+- OpenCode-side `artifacts=capture-store`
+- fully stable real-session validation across all local OpenCode installations
 
-### Current Validation Entry Points
+## Current Validation Entry Points
 
-- Contract and process integration tests:
+- Direct install:
+  - [opencode-direct-install.md](/e:/vibecoding/sdk/V1/docs/opencode-direct-install.md)
+- Plugin daemon tests:
+  - [opencode-platform-daemon.test.ts](/e:/vibecoding/sdk/V1/packages/client/src/__tests__/opencode-platform-daemon.test.ts)
+- Transparent bridge tests:
+  - [transparent-runtime-bridge.test.ts](/e:/vibecoding/sdk/V1/packages/client/src/__tests__/transparent-runtime-bridge.test.ts)
+- Host path tests:
+  - [host.integration.test.ts](/e:/vibecoding/sdk/V1/packages/adapter-opencode/src/__tests__/host.integration.test.ts)
+- CLI fallback tests:
   - [contract.test.ts](/e:/vibecoding/sdk/V1/packages/adapter-opencode/src/__tests__/contract.test.ts)
   - [process.integration.test.ts](/e:/vibecoding/sdk/V1/packages/adapter-opencode/src/__tests__/process.integration.test.ts)
-  - [host.integration.test.ts](/e:/vibecoding/sdk/V1/packages/adapter-opencode/src/__tests__/host.integration.test.ts)
-- Real smoke path:
   - [real-smoke.test.ts](/e:/vibecoding/sdk/V1/packages/adapter-opencode/src/__tests__/real-smoke.test.ts)
 
-Run the baseline real smoke test with:
+Run the direct-install path with:
+
+```powershell
+npm run opencode:install-plugin
+npm run opencode:daemon
+```
+
+Run the CLI fallback real smoke test with:
 
 ```powershell
 $env:CTX_ENABLE_REAL_OPENCODE_SMOKE='1'
 cmd /c npx vitest run packages\adapter-opencode\src\__tests__\real-smoke.test.ts
 ```
 
-Run the transparent plugin capability smoke with:
-
-```powershell
-$env:CTX_ENABLE_REAL_OPENCODE_CAPABILITY_SMOKE='1'
-$env:CTX_DEBUG_OPENCODE='1'
-cmd /c npx vitest run packages\adapter-opencode\src\__tests__\real-smoke.test.ts -t "injects platform context into a real opencode run"
-```
-
 ## Other Adapters
 
-The platform capability model is already defined in a runtime-agnostic way, but only OpenCode currently has a production-shaped adapter package in this repository.
-
-Future matrix rows should be added for:
-
-- `adapter-claude-code`
-- `adapter-openclaw`
+The platform capability model is runtime-agnostic. OpenCode currently has the richest set of runtime paths in this repository, while OpenClaw is the cleaner target for a true SDK-shaped transparent runtime.

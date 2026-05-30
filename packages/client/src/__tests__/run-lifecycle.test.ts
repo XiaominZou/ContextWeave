@@ -3,7 +3,11 @@ import { describe, expect, test, vi } from "vitest";
 import { defaultCapabilityPolicy } from "@ctx/core";
 import { PLATFORM_MEMORY_SEARCH_TOOL, PLATFORM_MEMORY_WRITE_TOOL } from "@ctx/adapter-kit";
 import { createTestPlatform, drainHandle, RawMockAdapter } from "@ctx/testing";
-import { RUN_SUMMARY_METADATA_KEY, TOOL_CALL_REFS_METADATA_KEY } from "../internal/run-derived-context";
+import {
+  EVIDENCE_REFS_METADATA_KEY,
+  RUN_SUMMARY_METADATA_KEY,
+  TOOL_CALL_REFS_METADATA_KEY,
+} from "../internal/run-derived-context";
 import { TASK_SUMMARY_METADATA_KEY } from "../internal/task-derived-context";
 import { SESSION_SUMMARY_METADATA_KEY } from "../internal/session-derived-context";
 import { RUN_GRAPH_INDEX_METADATA_KEY, SESSION_GRAPH_INDEX_METADATA_KEY, TASK_GRAPH_INDEX_METADATA_KEY } from "../internal/session-graph";
@@ -604,6 +608,7 @@ describe("Run lifecycle", () => {
       const metadata = run.metadata as Record<string, unknown> | undefined;
       expect(metadata?.[RUN_SUMMARY_METADATA_KEY]).toBeDefined();
       expect(metadata?.[TOOL_CALL_REFS_METADATA_KEY]).toBeDefined();
+      expect(metadata?.[EVIDENCE_REFS_METADATA_KEY]).toBeDefined();
       expect(metadata?.[RUN_GRAPH_INDEX_METADATA_KEY]).toBeDefined();
     });
 
@@ -634,6 +639,11 @@ describe("Run lifecycle", () => {
       hasArtifact: boolean;
       artifactIds: string[];
       summaryText: string;
+    }>;
+    const evidenceRefs = metadata[EVIDENCE_REFS_METADATA_KEY] as Array<{
+      kind: string;
+      subject: string;
+      claim: string;
     }>;
 
     expect(summary).toMatchObject({
@@ -680,6 +690,23 @@ describe("Run lifecycle", () => {
       ]),
     );
     expect(toolRefs.find((ref) => ref.callId === "call_ignored")).toBeUndefined();
+    expect(evidenceRefs).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          kind: "failure",
+          subject: "bash",
+        }),
+        expect.objectContaining({
+          kind: "constraint",
+          subject: "bash",
+        }),
+        expect.objectContaining({
+          kind: "artifact",
+          subject: "write_file",
+          claim: "art_1, art_2",
+        }),
+      ]),
+    );
   });
 
   test("task completion persists aggregated task summary from prior runs", async () => {

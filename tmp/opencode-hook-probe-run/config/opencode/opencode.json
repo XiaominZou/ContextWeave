@@ -1,0 +1,6 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+    "plugin":  [
+                   "E:\\vibecoding\\sdk\\v2\\ContextWeave\\tmp\\opencode-hook-probe-plugin.mjs"
+               ]
+}

@@ -1,27 +1,47 @@
 ﻿# @ctx/adapter-opencode
 
-OpenCode runtime adapter.
+OpenCode runtime integration package.
 
 ## Responsibilities
 
-- renders OpenCode-specific invocation payloads
+- supports the transparent OpenCode integration paths used by the platform
+- keeps the legacy CLI adapter available for fallback, benchmarks, and contract coverage
+- renders OpenCode-specific invocation payloads where an adapter boundary is still needed
 - normalizes OpenCode raw events into canonical platform events
 - wires MCP bridge configuration for memory and platform task tools
-- overlays a temporary OpenCode plugin config when platform-owned context must be injected transparently
+- overlays a temporary OpenCode plugin config for the legacy CLI path when platform-owned context must be injected
 
-## Typical Use
+## Recommended Use
 
-Register it with `@ctx/client` at platform bootstrap:
+For normal OpenCode usage, install the local OpenCode plugin and run the platform daemon:
+
+```powershell
+npm run opencode:install-plugin
+npm run opencode:daemon
+```
+
+That path lets OpenCode remain the user-facing runtime while the platform daemon provides system context through OpenCode chat hooks before each model call.
+
+For platform-hosted execution, use `OpenCodePlatformHost` with `platform.runtime.bridge`. This lets the platform prepare canonical runs, assemble context, ingest normalized OpenCode output, and finalize the run through the transparent bridge.
 
 ```ts
 import { createContextPlatform } from "@ctx/client";
-import { OpenCodeAdapter } from "@ctx/adapter-opencode";
+import { OpenCodePlatformHost } from "@ctx/adapter-opencode";
 
 const platform = createContextPlatform({ store, memory });
-platform.runtime.adapters.register(new OpenCodeAdapter(options));
+const host = new OpenCodePlatformHost(options);
+
+const handle = await host.startRun({
+  bridge: platform.runtime.bridge,
+  workspaceId,
+  sessionId,
+  taskId,
+  capabilityPolicy,
+  metadata: { prompt },
+});
 ```
 
-When you run with `context: "inject"` or `context: "replace"`, `OpenCodeAdapter` now creates a per-run temporary OpenCode config overlay and loads a platform plugin that injects the platform snapshot through OpenCode's `experimental.chat.system.transform` hook. This keeps platform context out of the visible user prompt path.
+The older `OpenCodeAdapter` remains available for compatibility and benchmark baselines. It spawns `opencode run --format json` and, for `context: "inject"` or `context: "replace"`, creates a per-run temporary config overlay that injects the platform snapshot through OpenCode's `experimental.chat.system.transform` hook.
 
 ## Notes
 
@@ -29,5 +49,7 @@ This package is runtime-specific. Business code should still interact only with 
 
 ## Adapter Variants
 
-- `OpenCodeAdapter`: CLI adapter using `opencode run --format json`, now with transparent plugin-overlay context injection for non-native context modes
-- `OpenCodeHostAdapter`: transparent-host prototype that starts `opencode serve` and calls the server API with platform-owned context
+- `OpenCodePlatformHost`: preferred platform-hosted path using `platform.runtime.bridge` and OpenCode server APIs
+- `plugins/opencode/ctx-platform-plugin.mjs` + `scripts/opencode-platform-daemon.mjs`: preferred direct-install path for normal OpenCode sessions
+- `OpenCodeHostAdapter`: compatibility layer around the host-backed implementation
+- `OpenCodeAdapter`: legacy CLI fallback using `opencode run --format json`; useful for contract tests, smoke tests, and benchmarks
