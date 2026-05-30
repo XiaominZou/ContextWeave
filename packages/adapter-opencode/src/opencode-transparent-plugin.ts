@@ -20,7 +20,13 @@ const PLATFORM_PLUGIN_SOURCE = `export default async function () {
       const block = ["[PLATFORM_CONTEXT]", context, "[/PLATFORM_CONTEXT]"].join("\\n");
 
       if (policy === "replace") {
-        output.system = [block];
+        output.system.push([
+          "[CTX_PLATFORM_CONTROL]",
+          "ContextWeave manages runtime history, tool-result context, and prior conversation loaded into messages for this call.",
+          "Keep following the native OpenCode system prompt, tool rules, permissions, and safety constraints.",
+          "[/CTX_PLATFORM_CONTROL]",
+        ].join("\\n"));
+        output.system.push(block);
         return;
       }
 

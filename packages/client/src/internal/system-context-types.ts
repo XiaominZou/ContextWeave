@@ -10,6 +10,8 @@ export interface BuildSystemContextRequestV1 {
   cwd?: string;
   callId?: string;
   messageId?: string;
+  contextMode?: "inject" | "replace";
+  nativeSystem?: string[];
   requestStartedAt?: string;
   metadata?: Record<string, string>;
 }

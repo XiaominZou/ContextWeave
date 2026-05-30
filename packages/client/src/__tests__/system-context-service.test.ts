@@ -248,4 +248,35 @@ describe("system context service", () => {
     expect(result.internal?.workingState.currentIntent.userGoal).toBe("Instead update deployment release notes");
     expect(result.internal?.workingState.currentIntent.continuationOf).toBe("Fix refresh token concurrency bug");
   });
+
+  test("keeps replace-mode platform context separate from native OpenCode system instructions", async () => {
+    const result = await buildSystemContextForCall({
+      request: {
+        version: "1",
+        workspacePath: "/workspace/demo",
+        sessionId: "sess_replace",
+        taskId: "task_replace",
+        messageId: "msg_replace",
+        contextMode: "replace",
+        nativeSystem: [
+          "Use OpenCode tools carefully and ask for permission when required.",
+          "Inspect files before editing.",
+        ],
+      },
+      workspaceId: "ws_replace",
+      sessionId: "sess_replace",
+      taskId: "task_replace",
+      taskTitle: "Fix benchmark task",
+      taskObjective: "Fix failing SWE-Bench tests in src/app.py.",
+      recentMessages: [
+        { id: "msg_replace", role: "user", content: "Fix failing SWE-Bench tests in src/app.py." },
+      ],
+    });
+
+    expect(result.systemText).toContain("[CURRENT INTENT]");
+    expect(result.systemText).toContain("src/app.py");
+    expect(result.systemText).not.toContain("[PLATFORM RUNTIME CONTRACT]");
+    expect(result.systemText).not.toContain("[OPENCODE NATIVE RUNTIME CONTRACT]");
+    expect(result.systemText).not.toContain("Inspect files before editing.");
+  });
 });
