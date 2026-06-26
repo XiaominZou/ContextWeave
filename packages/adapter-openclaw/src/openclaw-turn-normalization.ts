@@ -34,6 +34,8 @@ export interface NormalizeOpenClawTurnOptions {
     | "isHeartbeat"
     | "sessionId"
     | "sessionKey"
+    | "originalUserText"
+    | "originalUserMessageCount"
   >;
   adapter?: string;
   createEventId?: () => string;
@@ -52,7 +54,13 @@ export function sliceOpenClawTurnMessages(input: {
 }
 
 export function normalizeOpenClawAfterTurn(input: NormalizeOpenClawTurnOptions): OpenClawTurnNormalizationResult {
-  const newMessages = sliceOpenClawTurnMessages(input.turn);
+  const newMessages = replacePollutedUserMessage(
+    sliceOpenClawTurnMessages({
+      messages: input.turn.messages,
+      prePromptMessageCount: input.turn.originalUserMessageCount ?? input.turn.prePromptMessageCount,
+    }),
+    input.turn.originalUserText,
+  );
   const createEventId = input.createEventId ?? createDefaultEventId;
   const now = input.now ?? (() => new Date().toISOString());
   const adapter = input.adapter ?? "openclaw";
@@ -153,8 +161,52 @@ export function normalizeOpenClawAfterTurn(input: NormalizeOpenClawTurnOptions):
   return {
     newMessages,
     events,
-    finalize: resolveFinalization(input.turn),
+    finalize: resolveFinalization(input.turn, newMessages),
   };
+}
+
+function replacePollutedUserMessage(
+  messages: OpenClawAgentMessage[],
+  originalUserText: string | undefined,
+): OpenClawAgentMessage[] {
+  const cleanText = typeof originalUserText === "string" && originalUserText.trim()
+    ? originalUserText.trim()
+    : undefined;
+  if (!cleanText) {
+    return messages;
+  }
+
+  const next = [...messages];
+  const userIndex = next.findIndex((message) => isRecord(message) && message.role === "user");
+  if (userIndex < 0) {
+    return next;
+  }
+  next[userIndex] = {
+    ...next[userIndex],
+    content: replaceContentText(next[userIndex].content, cleanText),
+  };
+  return next;
+}
+
+function replaceContentText(content: unknown, text: string): unknown {
+  if (typeof content === "string") {
+    return text;
+  }
+  if (Array.isArray(content)) {
+    let replaced = false;
+    const next = content.map((part) => {
+      if (!replaced && isRecord(part) && part.type === "text") {
+        replaced = true;
+        return { ...part, text };
+      }
+      return part;
+    });
+    return replaced ? next : [{ type: "text", text }, ...content];
+  }
+  if (isRecord(content) && typeof content.text === "string") {
+    return { ...content, text };
+  }
+  return text;
 }
 
 export function stringifyOpenClawContent(content: unknown): string {
@@ -167,6 +219,7 @@ export function stringifyOpenClawContent(content: unknown): string {
 
 function resolveFinalization(
   turn: NormalizeOpenClawTurnOptions["turn"],
+  newMessages: OpenClawAgentMessage[] = [],
 ): OpenClawTurnNormalizationResult["finalize"] {
   if (isCancelledTurn(turn)) {
     return {
@@ -187,6 +240,15 @@ function resolveFinalization(
     };
   }
 
+  const messageError = readFailedMessageError(newMessages);
+  if (messageError) {
+    return {
+      status: "failed",
+      reason: messageError.message,
+      error: messageError,
+    };
+  }
+
   return {
     status: "completed",
     reason: typeof turn.autoCompactionSummary === "string" && turn.autoCompactionSummary.trim()
@@ -195,6 +257,27 @@ function resolveFinalization(
         ? "heartbeat"
         : "turn_complete",
   };
+}
+
+function readFailedMessageError(messages: OpenClawAgentMessage[]): SerializedError | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (!isRecord(message)) {
+      continue;
+    }
+    const stopReason = readFirstString(message, "stopReason", "finishReason", "reason")?.toLowerCase();
+    const errorMessage = readFirstString(message, "errorMessage", "error", "messageError");
+    const hasErrorStop = stopReason === "error" || stopReason === "failed" || stopReason === "failure";
+    if (!hasErrorStop && !errorMessage) {
+      continue;
+    }
+    return {
+      code: readFirstString(message, "errorCode", "code") ?? "OPENCLAW_MESSAGE_ERROR",
+      message: errorMessage ?? `OpenClaw message failed with stopReason=${stopReason}`,
+      details: message,
+    };
+  }
+  return undefined;
 }
 
 function normalizeUsage(value: unknown):

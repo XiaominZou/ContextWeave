@@ -334,4 +334,83 @@ describe("OpenClaw turn normalization", () => {
       reason: "user interrupted",
     });
   });
+
+  it("marks turns failed when OpenClaw assistant messages stop with an error", () => {
+    const result = normalizeOpenClawAfterTurn({
+      run: {
+        workspaceId: "ws_1",
+        sessionId: "sess_1",
+        taskId: "task_1",
+        runId: "run_1",
+      },
+      turn: {
+        sessionId: "native-session-1",
+        prePromptMessageCount: 1,
+        messages: [
+          { role: "user", content: "please edit" },
+          {
+            role: "assistant",
+            content: [],
+            stopReason: "error",
+            errorMessage: "API rate limit reached",
+            usage: {
+              input: 0,
+              output: 0,
+            },
+          },
+        ],
+      },
+    });
+
+    expect(result.finalize).toEqual({
+      status: "failed",
+      reason: "API rate limit reached",
+      error: {
+        code: "OPENCLAW_MESSAGE_ERROR",
+        message: "API rate limit reached",
+        details: {
+          role: "assistant",
+          content: [],
+          stopReason: "error",
+          errorMessage: "API rate limit reached",
+          usage: {
+            input: 0,
+            output: 0,
+          },
+        },
+      },
+    });
+  });
+
+  it("uses cached original user text when OpenClaw returns a polluted prompt message", () => {
+    const result = normalizeOpenClawAfterTurn({
+      run: {
+        workspaceId: "ws_1",
+        sessionId: "sess_1",
+        taskId: "task_1",
+        runId: "run_1",
+      },
+      turn: {
+        sessionId: "native-session-1",
+        prePromptMessageCount: 0,
+        originalUserMessageCount: 1,
+        originalUserText: "fix the parser regression",
+        messages: [
+          { role: "system", content: "base" },
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "[CTX]\nlarge injected recall\n[/CTX]\nfix the parser regression" },
+            ],
+          },
+          { role: "assistant", content: "done" },
+        ],
+      },
+    });
+
+    expect(result.newMessages[0]).toEqual({
+      role: "user",
+      content: [{ type: "text", text: "fix the parser regression" }],
+    });
+  });
 });

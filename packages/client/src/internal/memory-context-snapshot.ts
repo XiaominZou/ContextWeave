@@ -195,17 +195,18 @@ export async function buildContextSnapshotV2FromSources(input: {
 }
 
 function buildHardSectionBlocks(workingState: WorkingStateV1): ContextBlock[] {
+  const goalModelLines = buildGoalModelLines(workingState);
   const blocks: ContextBlock[] = [
     {
       id: nextId("ctxblk"),
       kind: "system",
       title: "Current Intent",
-      content: workingState.currentIntent.userGoal,
+      content: goalModelLines.length ? goalModelLines.join("\n") : workingState.currentIntent.userGoal,
       sourceRef: workingState.id,
-      tokenEstimate: estimateTokens(workingState.currentIntent.userGoal),
+      tokenEstimate: estimateTokens(goalModelLines.length ? goalModelLines.join("\n") : workingState.currentIntent.userGoal),
       metadata: {
         lane: "hard-section",
-        inclusionReason: "current working intent",
+        inclusionReason: "root goal, current subgoal, and drift-aware working intent",
       },
     },
   ];
@@ -266,6 +267,22 @@ function buildHardSectionBlocks(workingState: WorkingStateV1): ContextBlock[] {
   }
 
   return blocks;
+}
+
+function buildGoalModelLines(workingState: WorkingStateV1): string[] {
+  const model = workingState.goalModel;
+  if (!model) {
+    return [];
+  }
+  const latestDriftSignal = model.driftSignals.slice(-1)[0];
+  return [
+    `Root goal: ${model.rootGoal}`,
+    model.currentSubgoal && model.currentSubgoal !== model.rootGoal
+      ? `Current subgoal: ${model.currentSubgoal}`
+      : undefined,
+    model.doneCriteria.length ? `Done criteria: ${model.doneCriteria.slice(-4).join("; ")}` : undefined,
+    latestDriftSignal ? `Goal drift signal: ${latestDriftSignal.kind} (${latestDriftSignal.confidence}) ${latestDriftSignal.text}` : undefined,
+  ].filter((value): value is string => Boolean(value));
 }
 
 function buildWorkingSetLines(workingState: WorkingStateV1): string[] {

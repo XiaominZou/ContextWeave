@@ -42,6 +42,7 @@ export interface RuntimeContextSelectionInputV1 {
   evidenceRefs?: SystemContextEvidenceRefV1[];
   toolEvents?: RuntimeToolEventV1[];
   graphSummaries?: RuntimeGraphSummaryV1[];
+  selectedSourceRefs?: string[];
   messages: RuntimePromptMessageV1[];
   tokenBudget: number;
   now?: string;
@@ -111,6 +112,7 @@ export function selectRuntimeContextForCall(input: RuntimeContextSelectionInputV
     tokenBudget: normalizeBudget(input.tokenBudget),
     latestUserIndex,
     latestAssistantIndex,
+    selectedSourceRefs: input.selectedSourceRefs,
   });
   const keepIndexes = selected.map((message) => message.index);
   const keepSet = new Set(keepIndexes);
@@ -249,8 +251,10 @@ function applyPromptBudget(input: {
   tokenBudget: number;
   latestUserIndex?: number;
   latestAssistantIndex?: number;
+  selectedSourceRefs?: string[];
 }): RuntimePromptMessageV1[] {
   const byIndex = new Map(input.messages.map((message) => [message.index, message]));
+  const selectedSourceRefs = new Set(input.selectedSourceRefs ?? []);
   const selected = new Map<number, RuntimePromptMessageV1>();
   let usedTokens = 0;
 
@@ -272,6 +276,10 @@ function applyPromptBudget(input: {
 
   add(input.latestUserIndex);
   add(input.latestAssistantIndex);
+
+  for (const index of selectedMessageIndexes(input.messages, selectedSourceRefs)) {
+    add(index);
+  }
 
   const ranked = input.includedBlocks
     .map((block) => ({
@@ -295,6 +303,19 @@ function applyPromptBudget(input: {
   }
 
   return [...selected.values()].sort((left, right) => left.index - right.index);
+}
+
+function selectedMessageIndexes(messages: RuntimePromptMessageV1[], selectedSourceRefs: Set<string>): number[] {
+  if (selectedSourceRefs.size === 0) {
+    return [];
+  }
+  const indexes = [];
+  for (const message of messages) {
+    if (selectedSourceRefs.has(messageSourceRef(message)) || selectedSourceRefs.has(message.id)) {
+      indexes.push(message.index);
+    }
+  }
+  return indexes;
 }
 
 interface RuntimeGraphSignals {

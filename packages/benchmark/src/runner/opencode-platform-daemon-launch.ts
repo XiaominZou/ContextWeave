@@ -8,6 +8,7 @@ export interface OpenCodePlatformDaemonHandle {
   port: number;
   baseUrl: string;
   stateDir: string;
+  promptArtifactDir: string;
   process: ChildProcess;
   stderr: string[];
   stdout: string[];
@@ -33,6 +34,21 @@ export interface OpenCodePlatformDaemonMetricsResponse {
     selectedTokenEstimate?: number;
     injectedTokenEstimate?: number;
     droppedTokenEstimate?: number;
+    injectSystemCalls?: number;
+    injectTriggeredCalls?: number;
+    injectEmptyCalls?: number;
+    injectSystemTokenEstimate?: number;
+    injectTriggerReasons?: Record<string, number>;
+    injectEmptyReasons?: Record<string, number>;
+    injectFuseCalls?: number;
+    injectPolicies?: Record<string, number>;
+    toolResultRefs?: number;
+    offloadedToolResultTokens?: number;
+    taskCanvases?: number;
+    replaceStrategyModes?: Record<string, number>;
+    loadingPolicyModes?: Record<string, number>;
+    injectedContextModes?: Record<string, number>;
+    replaceBehaviors?: Record<string, number>;
     sessions?: unknown[];
     [key: string]: unknown;
   };
@@ -42,16 +58,21 @@ export interface LaunchOpenCodePlatformDaemonInput {
   port?: number;
   host?: string;
   stateDir?: string;
+  promptArtifactDir?: string;
   contextMode?: "inject" | "replace";
+  replaceBehavior?: "noop" | "tap" | "shadow" | "guarded" | "force" | "adaptive";
   idleFinalizeMs?: number;
   env?: NodeJS.ProcessEnv;
   startupTimeoutMs?: number;
+  preserveStateDir?: boolean;
 }
 
 export async function launchOpenCodePlatformDaemon(input: LaunchOpenCodePlatformDaemonInput = {}): Promise<OpenCodePlatformDaemonHandle> {
   const host = input.host ?? "127.0.0.1";
   const port = input.port ?? await findLikelyFreePort();
   const stateDir = input.stateDir ?? await mkdtemp(path.join(tmpdir(), "ctx-opencode-swe-daemon-"));
+  const ownsStateDir = !input.stateDir;
+  const promptArtifactDir = input.promptArtifactDir ?? path.join(stateDir, "prompt-artifacts");
   const baseUrl = `http://${host}:${port}`;
   const stdout: string[] = [];
   const stderr: string[] = [];
@@ -72,7 +93,9 @@ export async function launchOpenCodePlatformDaemon(input: LaunchOpenCodePlatform
         CTX_OPENCODE_DAEMON_HOST: host,
         CTX_OPENCODE_DAEMON_PORT: String(port),
         CTX_OPENCODE_DAEMON_STATE_DIR: stateDir,
+        CTX_OPENCODE_PROMPT_ARTIFACT_DIR: promptArtifactDir,
         CTX_OPENCODE_PLATFORM_CONTEXT_MODE: input.contextMode ?? "replace",
+        CTX_OPENCODE_REPLACE_BEHAVIOR: input.replaceBehavior ?? "guarded",
         CTX_OPENCODE_RUN_IDLE_FINALIZE_MS: String(input.idleFinalizeMs ?? 1000),
       },
       stdio: ["ignore", "pipe", "pipe"],
@@ -89,7 +112,9 @@ export async function launchOpenCodePlatformDaemon(input: LaunchOpenCodePlatform
     await waitForHealth(baseUrl, input.startupTimeoutMs ?? 15_000, child, stderr);
   } catch (error) {
     await stopChild(child);
-    await rm(stateDir, { recursive: true, force: true });
+    if (ownsStateDir && !input.preserveStateDir) {
+      await rm(stateDir, { recursive: true, force: true });
+    }
     throw error;
   }
 
@@ -97,6 +122,7 @@ export async function launchOpenCodePlatformDaemon(input: LaunchOpenCodePlatform
     port,
     baseUrl,
     stateDir,
+    promptArtifactDir,
     process: child,
     stdout,
     stderr,
@@ -104,7 +130,9 @@ export async function launchOpenCodePlatformDaemon(input: LaunchOpenCodePlatform
     fetchState: async () => await fetchJson<unknown>(`${baseUrl}/v1/state`),
     stop: async () => {
       await stopChild(child);
-      await rm(stateDir, { recursive: true, force: true });
+      if (ownsStateDir && !input.preserveStateDir) {
+        await rm(stateDir, { recursive: true, force: true });
+      }
     },
   };
 }

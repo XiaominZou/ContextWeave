@@ -237,9 +237,24 @@ export async function createOpenCodeHostRun(
         },
       });
 
+      const platformContextPart = payload.configFileInjection
+        ? {
+            type: 'text',
+            text: [
+              '[PLATFORM_CONTEXT]',
+              payload.configFileInjection,
+              '[/PLATFORM_CONTEXT]',
+              '',
+              'Use the PLATFORM_CONTEXT above as authoritative context for this request.',
+            ].join('\n'),
+          }
+        : undefined;
       const promptBody = {
         ...(payload.configFileInjection ? { system: payload.configFileInjection } : {}),
-        parts: [{ type: 'text', text: userPrompt(input.run) }],
+        parts: [
+          ...(platformContextPart ? [platformContextPart] : []),
+          { type: 'text', text: userPrompt(input.run) },
+        ],
         ...(input.run.model ? { model: input.run.model } : {}),
         ...(options.agent ? { agent: options.agent } : {}),
         noReply: false,

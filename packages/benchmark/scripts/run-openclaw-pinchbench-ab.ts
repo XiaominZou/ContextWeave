@@ -225,6 +225,7 @@ async function prepareOpenClawState(input: {
 
   const pluginRoot = resolve(repoRoot, "plugins/openclaw");
   const daemonUrl = `http://127.0.0.1:${input.daemonPort ?? 4318}`;
+  const globalPluginConfig = readGlobalOpenClawPluginConfig(globalConfig, "ctx-platform-openclaw");
   const config: OpenClawConfig = {
     ...baseConfig,
     plugins: {
@@ -238,6 +239,9 @@ async function prepareOpenClawState(input: {
             daemonUrl,
             engineId: "ctx-platform",
             contextMode: input.contextMode,
+            ...(typeof globalPluginConfig.systemPromptOverride === "string" && globalPluginConfig.systemPromptOverride.trim()
+              ? { systemPromptOverride: globalPluginConfig.systemPromptOverride.trim() }
+              : {}),
           },
         },
       },
@@ -247,6 +251,17 @@ async function prepareOpenClawState(input: {
     },
   };
   await writeFile(configPath, `${JSON.stringify(config, null, 2)}\n`, "utf8");
+}
+
+function readGlobalOpenClawPluginConfig(globalConfig: OpenClawConfig, pluginId: string): Record<string, unknown> {
+  if (!isRecord(globalConfig.plugins) || !isRecord(globalConfig.plugins.entries)) {
+    return {};
+  }
+  const entry = globalConfig.plugins.entries[pluginId];
+  if (!isRecord(entry) || !isRecord(entry.config)) {
+    return {};
+  }
+  return entry.config;
 }
 
 function buildScenarioEnv(input: { homeDir: string; stateDir: string }): NodeJS.ProcessEnv {

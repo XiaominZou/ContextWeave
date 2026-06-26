@@ -1,8 +1,16 @@
-#!/usr/bin/env node
 import path from "node:path";
 
 const BASE_URL = process.env.CTX_OPENCODE_PLATFORM_DAEMON_URL || "http://127.0.0.1:4317";
 const CONTEXT_MODE = process.env.CTX_OPENCODE_PLATFORM_CONTEXT_MODE || "inject";
+const REPLACE_BEHAVIOR = process.env.CTX_OPENCODE_REPLACE_BEHAVIOR || "guarded";
+const NOOP = process.env.CTX_OPENCODE_NOOP === "1" || REPLACE_BEHAVIOR === "noop";
+const OBSERVE_ONLY = process.env.CTX_OPENCODE_OBSERVE_ONLY === "1" || REPLACE_BEHAVIOR === "tap";
+const ASYNC_CONTEXT_PLANNING = process.env.CTX_OPENCODE_ASYNC_CONTEXT_PLANNING === "1" || REPLACE_BEHAVIOR === "shadow";
+const ASYNC_OBSERVATION_EVENTS = process.env.CTX_OPENCODE_ASYNC_OBSERVATION_EVENTS === "1" || REPLACE_BEHAVIOR === "shadow";
+const NATIVE_BYPASS_TOKEN_THRESHOLD = Number(process.env.CTX_OPENCODE_NATIVE_BYPASS_TOKEN_THRESHOLD || "3000");
+const TRANSPARENT_NATIVE_BYPASS = process.env.CTX_OPENCODE_TRANSPARENT_NATIVE_BYPASS === "1" || REPLACE_BEHAVIOR === "adaptive";
+const ADAPTIVE_CONTROL_BLOCK = process.env.CTX_OPENCODE_ADAPTIVE_CONTROL_BLOCK === "1";
+const RUNTIME_OFFLOAD_REENTRY = process.env.CTX_OPENCODE_RUNTIME_OFFLOAD_REENTRY === "1";
 const BENCHMARK_RUN_ID = process.env.CTX_BENCHMARK_RUN_ID || process.env.SWE_BENCH_RUN_ID || "";
 const SWE_INSTANCE_ID = process.env.CTX_SWE_INSTANCE_ID || process.env.SWE_INSTANCE_ID || "";
 const BENCHMARK_VARIANT = process.env.CTX_BENCHMARK_VARIANT || process.env.SWE_BENCH_VARIANT || "";
@@ -10,6 +18,9 @@ const BENCHMARK_VARIANT = process.env.CTX_BENCHMARK_VARIANT || process.env.SWE_B
 export default async function (input) {
   const directory = input?.directory || process.cwd();
   let activeOpenCodeSessionId;
+  const transparentNativeBypassBySession = new Map();
+  const runtimeTransparentLockBySession = new Map();
+  const observedSignalsBySession = new Map();
 
   async function post(route, payload, options = {}) {
     const timeoutMs = Number.isFinite(options.timeoutMs) ? options.timeoutMs : 10000;
@@ -40,6 +51,10 @@ export default async function (input) {
       }
       return undefined;
     }
+  }
+
+  function enqueuePost(route, payload, options = {}) {
+    void tryPost(route, payload, options);
   }
 
   function readSessionId(input) {
@@ -141,8 +156,86 @@ export default async function (input) {
       "[CTX_PLATFORM_CONTROL]",
       "ContextWeave manages runtime history, tool-result context, and prior conversation loaded into messages for this call.",
       "Keep following the native OpenCode system prompt, tool rules, permissions, and safety constraints.",
+      "For code edits, keep the patch focused: do not reformat, rewrite, reorder imports, or touch generated artifacts unless required by the user request.",
+      "Prefer the smallest local edit over rewriting whole files; preserve existing formatting, quotes, import layout, and line endings.",
+      "When using an edit tool, replace the smallest exact string that implements the fix; avoid replacing an entire function or file for a one-line change.",
       "[/CTX_PLATFORM_CONTROL]",
     ].join("\n");
+  }
+
+  function sessionKey(hookInput) {
+    return readSessionId(hookInput ?? {}) || "__default__";
+  }
+
+  function setTransparentNativeBypass(hookInput, active) {
+    if (!TRANSPARENT_NATIVE_BYPASS) {
+      return;
+    }
+    transparentNativeBypassBySession.set(sessionKey(hookInput), active === true);
+  }
+
+  function isTransparentNativeBypassActive(hookInput) {
+    return TRANSPARENT_NATIVE_BYPASS && transparentNativeBypassBySession.get(sessionKey(hookInput)) === true;
+  }
+
+  function lockRuntimeTransparentBypass(hookInput) {
+    runtimeTransparentLockBySession.set(sessionKey(hookInput), true);
+  }
+
+  function isRuntimePromptTransparentLocked(hookInput) {
+    return runtimeTransparentLockBySession.get(sessionKey(hookInput)) === true;
+  }
+
+  function runtimeBypassMode(hookInput) {
+    return RUNTIME_OFFLOAD_REENTRY && isRuntimePromptTransparentLocked(hookInput) ? "offload-only" : undefined;
+  }
+
+  function recordObservedSignal(hookInput) {
+    const key = sessionKey(hookInput);
+    observedSignalsBySession.set(key, (observedSignalsBySession.get(key) ?? 0) + 1);
+  }
+
+  function hasObservedTrajectory(hookInput) {
+    return (observedSignalsBySession.get(sessionKey(hookInput)) ?? 0) > 0;
+  }
+
+  function shouldAttachReplaceControlBlock() {
+    if (CONTEXT_MODE !== "replace") {
+      return false;
+    }
+    if (REPLACE_BEHAVIOR === "adaptive") {
+      return ADAPTIVE_CONTROL_BLOCK;
+    }
+    return ["guarded", "force"].includes(REPLACE_BEHAVIOR);
+  }
+
+  function estimateTokens(text) {
+    return Math.ceil(String(text || "").length / 4);
+  }
+
+  function shouldBypassSmallNativePrompt(messages) {
+    if (CONTEXT_MODE !== "replace" || REPLACE_BEHAVIOR === "force" || REPLACE_BEHAVIOR === "shadow") {
+      return false;
+    }
+    if (!Number.isFinite(NATIVE_BYPASS_TOKEN_THRESHOLD) || NATIVE_BYPASS_TOKEN_THRESHOLD <= 0) {
+      return false;
+    }
+    if (hasRuntimeFailureEvidence(messages)) {
+      return false;
+    }
+    const text = messages.map((message) => partsToText(message?.parts)).join("\n");
+    return estimateTokens(text) <= NATIVE_BYPASS_TOKEN_THRESHOLD;
+  }
+
+  function hasRuntimeFailureEvidence(messages) {
+    return messages.some((message) => {
+      const role = messageRole(message);
+      if (role === "user") {
+        return false;
+      }
+      const text = partsToText(message?.parts);
+      return /\b(failed|failure|error|assertionerror|traceback|pytest|test_|exception)\b/i.test(text);
+    });
   }
 
   function toOpenCodeMessage(message) {
@@ -235,25 +328,59 @@ export default async function (input) {
 
   return {
     "experimental.chat.messages.transform": async (hookInput, output) => {
+      if (NOOP) {
+        return;
+      }
       if (!Array.isArray(output?.messages) || output.messages.length === 0) {
         return;
       }
 
+      const usage = extractUsage(hookInput, output);
+      if (usage) {
+        const payload = bindingPayload({ hookInput, usage });
+        if (ASYNC_OBSERVATION_EVENTS || OBSERVE_ONLY) {
+          enqueuePost("/v1/run/usage", payload);
+        } else {
+          await tryPost("/v1/run/usage", payload);
+        }
+      }
+      if (OBSERVE_ONLY) {
+        return;
+      }
+
       const contextMode = CONTEXT_MODE === "replace" ? "replace" : "inject";
-      const result = await tryPost("/v1/context/messages", bindingPayload({
+      if (isRuntimePromptTransparentLocked(hookInput) && !RUNTIME_OFFLOAD_REENTRY) {
+        return;
+      }
+      if (contextMode === "replace" && shouldBypassSmallNativePrompt(output.messages) && !hasObservedTrajectory(hookInput)) {
+        setTransparentNativeBypass(hookInput, true);
+        return;
+      }
+      setTransparentNativeBypass(hookInput, false);
+      const contextPayload = bindingPayload({
         hookInput,
         model: hookInput?.model?.id || hookInput?.model?.name || null,
         callId: hookInput?.callID || hookInput?.callId || null,
         messageId: hookInput?.messageID || hookInput?.messageId || null,
         contextMode,
+        replaceBehavior: REPLACE_BEHAVIOR,
+        runtimeBypassMode: runtimeBypassMode(hookInput),
         messages: sanitizeMessages(output.messages),
-      }));
-      const usage = extractUsage(hookInput, output);
-      if (usage) {
-        await tryPost("/v1/run/usage", bindingPayload({ hookInput, usage }));
+      });
+      if (ASYNC_CONTEXT_PLANNING) {
+        enqueuePost("/v1/context/messages", contextPayload, { timeoutMs: 10000 });
+        return;
       }
+      const result = await tryPost("/v1/context/messages", contextPayload);
 
       if (!result || contextMode !== "replace" || !Array.isArray(result.keepIndexes)) {
+        return;
+      }
+      if (REPLACE_BEHAVIOR === "shadow") {
+        return;
+      }
+      if (result?.replaceStrategy?.policyMode === "runtime-bypass") {
+        lockRuntimeTransparentBypass(hookInput);
         return;
       }
 
@@ -278,6 +405,16 @@ export default async function (input) {
       }
     },
     "chat.message": async (hookInput, output) => {
+      if (NOOP) {
+        return;
+      }
+      if (OBSERVE_ONLY) {
+        const usage = extractUsage(hookInput, output);
+        if (usage) {
+          enqueuePost("/v1/run/usage", bindingPayload({ hookInput, usage }), { timeoutMs: 2000 });
+        }
+        return;
+      }
       const text = partsToText(output?.parts);
       const parts = sanitizeParts(output?.parts);
       if (!text && parts.length === 0) {
@@ -287,23 +424,42 @@ export default async function (input) {
         typeof output?.role === "string" ? output.role :
         typeof hookInput?.role === "string" ? hookInput.role :
         undefined;
-      await tryPost("/v1/chat/message", bindingPayload({
+      const messagePayload = bindingPayload({
         hookInput,
         role,
         text,
         parts,
-      }), { timeoutMs: 2000 });
+      });
+      recordObservedSignal(hookInput);
+      if (ASYNC_OBSERVATION_EVENTS) {
+        enqueuePost("/v1/chat/message", messagePayload, { timeoutMs: 2000 });
+      } else {
+        await tryPost("/v1/chat/message", messagePayload, { timeoutMs: 2000 });
+      }
       const usage = extractUsage(hookInput, output);
       if (usage) {
-        await tryPost("/v1/run/usage", bindingPayload({ hookInput, usage }), { timeoutMs: 2000 });
+        const usagePayload = bindingPayload({ hookInput, usage });
+        if (ASYNC_OBSERVATION_EVENTS) {
+          enqueuePost("/v1/run/usage", usagePayload, { timeoutMs: 2000 });
+        } else {
+          await tryPost("/v1/run/usage", usagePayload, { timeoutMs: 2000 });
+        }
       }
     },
     "experimental.chat.system.transform": async (hookInput, output) => {
+      if (NOOP) {
+        return;
+      }
+      if (isRuntimePromptTransparentLocked(hookInput)) {
+        return;
+      }
       if (!Array.isArray(output.system)) {
         output.system = [];
       }
       if (CONTEXT_MODE === "replace") {
-        output.system.push(platformControlBlock());
+        if (shouldAttachReplaceControlBlock()) {
+          output.system.push(platformControlBlock());
+        }
         return;
       }
 
@@ -326,24 +482,48 @@ export default async function (input) {
       output.system.push(wrapped);
     },
     "tool.execute.before": async (hookInput, output) => {
-      await tryPost("/v1/tool/event", bindingPayload({
+      if (NOOP) {
+        return;
+      }
+      if (OBSERVE_ONLY) {
+        return;
+      }
+      const payload = bindingPayload({
         hookInput,
         phase: "before",
         callId: hookInput?.callID || hookInput?.callId || hookInput?.toolCallID || hookInput?.toolCallId || null,
         toolName: hookInput?.tool || hookInput?.name || hookInput?.toolName || output?.tool || output?.name || null,
         input: sanitizeValue(hookInput?.input ?? hookInput?.arguments ?? output?.input, 0),
-      }), { timeoutMs: 2000 });
+      });
+      recordObservedSignal(hookInput);
+      if (ASYNC_OBSERVATION_EVENTS) {
+        enqueuePost("/v1/tool/event", payload, { timeoutMs: 2000 });
+      } else {
+        await tryPost("/v1/tool/event", payload, { timeoutMs: 2000 });
+      }
     },
     "tool.execute.after": async (hookInput, output) => {
-      await tryPost("/v1/tool/event", bindingPayload({
+      if (NOOP) {
+        return;
+      }
+      if (OBSERVE_ONLY) {
+        return;
+      }
+      const payload = bindingPayload({
         hookInput,
         phase: "after",
         callId: hookInput?.callID || hookInput?.callId || hookInput?.toolCallID || hookInput?.toolCallId || output?.callID || output?.callId || null,
-        toolName: hookInput?.tool || hookInput?.name || hookInput?.toolName || output?.tool || output?.name || null,
-        input: sanitizeValue(hookInput?.input ?? hookInput?.arguments, 0),
+        toolName: hookInput?.tool || hookInput?.name || hookInput?.toolName || output?.tool || output?.name || output?.toolName || null,
+        input: sanitizeValue(hookInput?.input ?? hookInput?.arguments ?? output?.input ?? output?.arguments, 0),
         output: sanitizeValue(output, 0),
         isError: output?.isError === true || output?.error === true,
-      }), { timeoutMs: 2000 });
+      });
+      recordObservedSignal(hookInput);
+      if (ASYNC_OBSERVATION_EVENTS) {
+        enqueuePost("/v1/tool/event", payload, { timeoutMs: 2000 });
+      } else {
+        await tryPost("/v1/tool/event", payload, { timeoutMs: 2000 });
+      }
     },
   };
 }

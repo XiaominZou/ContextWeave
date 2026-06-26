@@ -24,6 +24,8 @@ export interface RunOpenCodeSweProABInput {
   resultsDir?: string;
   pluginPath?: string;
   contextMode?: "inject" | "replace";
+  replaceBehavior?: "noop" | "tap" | "shadow" | "guarded" | "force" | "adaptive";
+  daemonEnv?: NodeJS.ProcessEnv;
   extraEnv?: Record<string, string>;
   usageProxy?: boolean;
   targetBaseUrl?: string;
@@ -36,6 +38,22 @@ export interface OpenCodeSweProRunResult {
   variant: OpenCodeSweVariant;
   command: string;
   cwd: string;
+  commandResolved: boolean;
+  patchBytes: number | null;
+  repo?: string;
+  repoDir?: string;
+  promptPath?: string;
+  predPath?: string;
+  model?: string;
+  idleCompleted?: boolean;
+  opencodeExitCode?: number | null;
+  prepareOnly?: boolean;
+  verifierStatus: "not_run" | "passed" | "failed" | "error" | null;
+  verifierCommand?: string;
+  verifierExitCode?: number | null;
+  verifierStdoutPath?: string;
+  verifierStderrPath?: string;
+  sweResolved: boolean;
   resolved: boolean;
   exitCode: number | null;
   signal: NodeJS.Signals | null;
@@ -46,6 +64,8 @@ export interface OpenCodeSweProRunResult {
   llmCalls: number | null;
   toolCalls: number | null;
   platformMetrics?: OpenCodePlatformDaemonMetricsResponse["metrics"];
+  platformDaemonStateDir?: string;
+  promptArtifactDir?: string;
   usageProxyMetrics?: OpenCodeUsageProxyMetrics;
   stdoutPath: string;
   stderrPath: string;
@@ -95,6 +115,8 @@ export async function runOpenCodeSweProAB(input: RunOpenCodeSweProABInput): Prom
           resultsDir,
           pluginPath: input.pluginPath,
           contextMode: input.contextMode ?? "replace",
+          replaceBehavior: input.replaceBehavior ?? "guarded",
+          daemonEnv: input.daemonEnv,
           extraEnv: input.extraEnv ?? {},
           usageProxy: input.usageProxy ?? true,
           targetBaseUrl: input.targetBaseUrl,
@@ -118,7 +140,7 @@ function summarizeOpenCodeSweProAB(runs: OpenCodeSweProRunResult[]): OpenCodeSwe
       return {
         variant,
         runs: subset.length,
-        resolvedRate: subset.length ? subset.filter((run) => run.resolved).length / subset.length : 0,
+        resolvedRate: subset.length ? subset.filter((run) => run.sweResolved).length / subset.length : 0,
         medianInputTokens: medianNullable(subset.map((run) => run.inputTokens)),
         medianOutputTokens: medianNullable(subset.map((run) => run.outputTokens)),
         medianTotalTokens: medianNullable(subset.map((run) => run.inputTokens !== null && run.outputTokens !== null ? run.inputTokens + run.outputTokens : null)),
@@ -139,6 +161,8 @@ async function runOneVariant(input: {
   resultsDir: string;
   pluginPath?: string;
   contextMode: "inject" | "replace";
+  replaceBehavior: "noop" | "tap" | "shadow" | "guarded" | "force" | "adaptive";
+  daemonEnv?: NodeJS.ProcessEnv;
   extraEnv: Record<string, string>;
   usageProxy: boolean;
   targetBaseUrl?: string;
@@ -154,6 +178,8 @@ async function runOneVariant(input: {
   const artifactBase = `${sanitizeFileName(input.instance.id)}-${input.variant}-${input.iteration}`;
   const stdoutPath = resolve(input.resultsDir, `${artifactBase}.stdout.txt`);
   const stderrPath = resolve(input.resultsDir, `${artifactBase}.stderr.txt`);
+  const platformDaemonStateDir = resolve(input.resultsDir, `${artifactBase}.daemon-state`);
+  const promptArtifactDir = resolve(input.resultsDir, `${artifactBase}.prompt-artifacts`);
 
   let daemon: Awaited<ReturnType<typeof launchOpenCodePlatformDaemon>> | undefined;
   let usageProxy: OpenCodeUsageProxyHandle | undefined;
@@ -173,6 +199,11 @@ async function runOneVariant(input: {
     if (input.variant === "platform") {
       daemon = await launchOpenCodePlatformDaemon({
         contextMode: input.contextMode,
+        replaceBehavior: input.replaceBehavior,
+        stateDir: platformDaemonStateDir,
+        promptArtifactDir,
+        preserveStateDir: true,
+        env: input.daemonEnv,
       });
       preparedEnv = await prepareOpenCodeSwePlatformEnv({
         benchmarkRunId: input.benchmarkRunId,
@@ -181,6 +212,7 @@ async function runOneVariant(input: {
         daemonStateDir: daemon.stateDir,
         pluginPath: input.pluginPath,
         contextMode: input.contextMode,
+        replaceBehavior: input.replaceBehavior,
         usageProxyBaseUrl: usageProxy?.baseUrl,
       });
     } else {
@@ -205,6 +237,10 @@ async function runOneVariant(input: {
     });
     await writeFile(stdoutPath, processResult.stdout, "utf8");
     await writeFile(stderrPath, processResult.stderr, "utf8");
+    const commandResolved = processResult.exitCode === 0 && !processResult.timedOut;
+    const runMetadata = readRunMetadataFromStdout(processResult.stdout);
+    const patchBytes = runMetadata.patchBytes;
+    const sweResolved = commandResolved && (patchBytes ?? 0) > 0;
 
     if (daemon) {
       try {
@@ -225,7 +261,23 @@ async function runOneVariant(input: {
       variant: input.variant,
       command,
       cwd,
-      resolved: processResult.exitCode === 0 && !processResult.timedOut,
+      commandResolved,
+      patchBytes,
+      repo: runMetadata.repo,
+      repoDir: runMetadata.repoDir,
+      promptPath: runMetadata.promptPath,
+      predPath: runMetadata.predPath,
+      model: runMetadata.model,
+      idleCompleted: runMetadata.idleCompleted,
+      opencodeExitCode: runMetadata.opencodeExitCode,
+      prepareOnly: runMetadata.prepareOnly,
+      verifierStatus: runMetadata.verifierStatus,
+      verifierCommand: runMetadata.verifierCommand,
+      verifierExitCode: runMetadata.verifierExitCode,
+      verifierStdoutPath: runMetadata.verifierStdoutPath,
+      verifierStderrPath: runMetadata.verifierStderrPath,
+      sweResolved,
+      resolved: sweResolved,
       exitCode: processResult.exitCode,
       signal: processResult.signal,
       timedOut: processResult.timedOut,
@@ -235,6 +287,8 @@ async function runOneVariant(input: {
       llmCalls: readMetricNumber(usageProxyMetrics?.llmCalls) ?? (input.variant === "platform" ? readMetricNumber(platformMetrics?.llmCalls) : null),
       toolCalls: input.variant === "platform" ? readMetricNumber(platformMetrics?.toolCalls) : null,
       platformMetrics,
+      platformDaemonStateDir: input.variant === "platform" ? daemon?.stateDir ?? platformDaemonStateDir : undefined,
+      promptArtifactDir: input.variant === "platform" ? daemon?.promptArtifactDir ?? promptArtifactDir : undefined,
       usageProxyMetrics,
       stdoutPath,
       stderrPath,
@@ -332,6 +386,87 @@ function renderCommand(command: string, values: Record<string, string>): string 
 
 function readMetricNumber(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
+function readRunMetadataFromStdout(stdout: string): {
+  patchBytes: number | null;
+  repo?: string;
+  repoDir?: string;
+  promptPath?: string;
+  predPath?: string;
+  model?: string;
+  idleCompleted?: boolean;
+  opencodeExitCode?: number | null;
+  prepareOnly?: boolean;
+  verifierStatus: OpenCodeSweProRunResult["verifierStatus"];
+  verifierCommand?: string;
+  verifierExitCode?: number | null;
+  verifierStdoutPath?: string;
+  verifierStderrPath?: string;
+} {
+  const text = stdout.trim();
+  if (!text) {
+    return { patchBytes: null, verifierStatus: null };
+  }
+  for (const candidate of [text, ...extractTrailingJsonCandidates(text), ...text.split(/\r?\n/).reverse()]) {
+    try {
+      const parsed = JSON.parse(candidate) as {
+        patchBytes?: unknown;
+        verifierStatus?: unknown;
+        repo?: unknown;
+        repoDir?: unknown;
+        promptPath?: unknown;
+        predPath?: unknown;
+        model?: unknown;
+        idleCompleted?: unknown;
+        opencodeExitCode?: unknown;
+        prepareOnly?: unknown;
+        verifierCommand?: unknown;
+        verifierExitCode?: unknown;
+        verifierStdoutPath?: unknown;
+        verifierStderrPath?: unknown;
+      };
+      if (typeof parsed.patchBytes === "number" && Number.isFinite(parsed.patchBytes)) {
+        return {
+          patchBytes: parsed.patchBytes,
+          repo: typeof parsed.repo === "string" ? parsed.repo : undefined,
+          repoDir: typeof parsed.repoDir === "string" ? parsed.repoDir : undefined,
+          promptPath: typeof parsed.promptPath === "string" ? parsed.promptPath : undefined,
+          predPath: typeof parsed.predPath === "string" ? parsed.predPath : undefined,
+          model: typeof parsed.model === "string" ? parsed.model : undefined,
+          idleCompleted: typeof parsed.idleCompleted === "boolean" ? parsed.idleCompleted : undefined,
+          opencodeExitCode: typeof parsed.opencodeExitCode === "number" && Number.isFinite(parsed.opencodeExitCode) ? parsed.opencodeExitCode : null,
+          prepareOnly: typeof parsed.prepareOnly === "boolean" ? parsed.prepareOnly : undefined,
+          verifierStatus: readVerifierStatus(parsed.verifierStatus),
+          verifierCommand: typeof parsed.verifierCommand === "string" ? parsed.verifierCommand : undefined,
+          verifierExitCode: typeof parsed.verifierExitCode === "number" && Number.isFinite(parsed.verifierExitCode) ? parsed.verifierExitCode : null,
+          verifierStdoutPath: typeof parsed.verifierStdoutPath === "string" ? parsed.verifierStdoutPath : undefined,
+          verifierStderrPath: typeof parsed.verifierStderrPath === "string" ? parsed.verifierStderrPath : undefined,
+        };
+      }
+    } catch {
+      // Some wrappers print logs before the final JSON result.
+    }
+  }
+  return { patchBytes: null, verifierStatus: null };
+}
+
+function extractTrailingJsonCandidates(text: string): string[] {
+  const candidates: string[] = [];
+  for (let index = text.lastIndexOf("{"); index >= 0; index = text.lastIndexOf("{", index - 1)) {
+    const candidate = text.slice(index).trim();
+    if (candidate.endsWith("}")) {
+      candidates.push(candidate);
+    }
+    if (candidates.length >= 20) {
+      break;
+    }
+  }
+  return candidates;
+}
+
+function readVerifierStatus(value: unknown): OpenCodeSweProRunResult["verifierStatus"] {
+  return value === "not_run" || value === "passed" || value === "failed" || value === "error" ? value : null;
 }
 
 function medianNullable(values: Array<number | null>): number | null {

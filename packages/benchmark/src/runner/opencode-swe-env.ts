@@ -16,6 +16,7 @@ export interface PrepareOpenCodeSweEnvInput {
   daemonStateDir?: string;
   pluginPath?: string;
   contextMode?: "inject" | "replace";
+  replaceBehavior?: "noop" | "tap" | "shadow" | "guarded" | "force" | "adaptive";
   usageProxyBaseUrl?: string;
   baseEnv?: NodeJS.ProcessEnv;
 }
@@ -83,6 +84,7 @@ async function prepareOpenCodeSweEnv(input: PrepareOpenCodeSweEnvInput): Promise
 
   if (input.variant === "platform") {
     env.CTX_OPENCODE_PLATFORM_CONTEXT_MODE = input.contextMode ?? "replace";
+    env.CTX_OPENCODE_REPLACE_BEHAVIOR = input.replaceBehavior ?? "guarded";
     env.CTX_OPENCODE_PLATFORM_DAEMON_URL = input.daemonUrl ?? "";
     if (input.daemonStateDir) {
       env.CTX_OPENCODE_DAEMON_STATE_DIR = input.daemonStateDir;

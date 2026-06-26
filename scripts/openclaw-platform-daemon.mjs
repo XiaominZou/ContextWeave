@@ -6,6 +6,9 @@ import { homedir } from "node:os";
 import path from "node:path";
 
 import { normalizeOpenClawAfterTurn, sliceOpenClawTurnMessages, stringifyOpenClawContent } from "../packages/adapter-openclaw/src/index.ts";
+import { buildContextFrame, decideContextOperation } from "../packages/client/src/internal/context-decision.ts";
+import { buildSystemContextForCall } from "../packages/client/src/internal/system-context-service.ts";
+import { buildTaskCanvasProjection } from "../packages/client/src/internal/task-canvas.ts";
 import { createContextPlatform } from "../packages/client/src/platform.ts";
 import { defaultCapabilityPolicy } from "../packages/core/src/policies.ts";
 import { createFileBackedMemorySubsystem } from "../packages/testing/src/file-backed-memory.ts";
@@ -13,6 +16,7 @@ import { FileBackedStore } from "../packages/testing/src/file-backed-store.ts";
 
 const HOST = process.env.CTX_OPENCLAW_DAEMON_HOST || "127.0.0.1";
 const PORT = Number(process.env.CTX_OPENCLAW_DAEMON_PORT || "4318");
+const DEFAULT_CONTEXT_LOADING_PROFILE = process.env.CTX_OPENCLAW_CONTEXT_LOADING_PROFILE === "minimal" ? "minimal" : "full";
 const USER_ID = process.env.CTX_OPENCLAW_USER_ID || undefined;
 const STATE_DIR = process.env.CTX_OPENCLAW_DAEMON_STATE_DIR || path.join(homedir(), ".openclaw", "ctx-platform-daemon");
 const STORE_FILE = process.env.CTX_OPENCLAW_DAEMON_STORE_FILE || path.join(STATE_DIR, "platform-store.json");
@@ -33,6 +37,10 @@ const client = platform.client();
 
 const bindings = loadBindings(BINDINGS_FILE);
 const transcripts = loadTranscripts(TRANSCRIPTS_FILE);
+const contextDecisionsBySession = new Map();
+const taskCanvasesBySession = new Map();
+const turnsBySession = new Map();
+const workingStatesByTurn = new Map();
 
 const server = http.createServer(async (request, response) => {
   try {
@@ -91,13 +99,32 @@ const server = http.createServer(async (request, response) => {
 
       const prompt = resolvePromptText(body, Array.isArray(body.messages) ? body.messages : []);
       const contextMode = resolveContextMode(body);
+      const systemContextResult = await buildOpenClawSystemContext({
+        binding,
+        body,
+        prompt,
+        messages: Array.isArray(body.messages) ? body.messages : [],
+        contextMode,
+      });
       const preparedResult = await prepareBridgeRun(binding, body, prompt, contextMode, "superseded_by_new_assemble");
       binding = preparedResult.binding;
+      const contextDecisionResult = buildOpenClawContextDecision({
+        binding,
+        body,
+        prompt,
+        messages: Array.isArray(body.messages) ? body.messages : [],
+        contextMode,
+        prepared: preparedResult.prepared,
+        systemContext: systemContextResult,
+      });
 
       const assembledMessages = buildAssembledMessages({
         messages: Array.isArray(body.messages) ? body.messages : [],
         prompt: typeof body.prompt === "string" ? body.prompt : undefined,
-        systemPromptAddition: preparedResult.prepared.prompt.systemPrompt,
+        systemPromptAddition: [
+          systemContextResult.result.systemText || preparedResult.prepared.prompt.systemPrompt,
+          renderOpenClawCanvasAddition(contextDecisionResult.activeCanvas),
+        ].filter(Boolean).join("\n\n"),
         contextMode,
       });
 
@@ -109,6 +136,10 @@ const server = http.createServer(async (request, response) => {
         runId: preparedResult.prepared.run.id,
         snapshotId: preparedResult.prepared.snapshot?.id,
         explanation: preparedResult.prepared.snapshot?.explanation,
+        contextDecision: contextDecisionResult.contextDecision,
+        activeCanvas: contextDecisionResult.activeCanvas,
+        workingStateId: systemContextResult.result.workingStateId,
+        systemContextSnapshotId: systemContextResult.result.snapshotId,
       });
       return;
     }
@@ -153,12 +184,16 @@ const server = http.createServer(async (request, response) => {
           status: typeof body.status === "string" ? body.status : undefined,
           error: body.error,
           cancelled: body.cancelled === true,
+          originalUserText: typeof body.originalUserText === "string" ? body.originalUserText : undefined,
+          originalUserMessageCount: typeof body.originalUserMessageCount === "number" ? body.originalUserMessageCount : undefined,
         },
       });
 
-      for (const message of normalizedTurn.newMessages) {
-        appendTranscript(binding.sessionId, message);
-        await maybeUpdateTaskFromMessage(binding, message);
+      if (normalizedTurn.finalize.status === "completed") {
+        for (const message of normalizedTurn.newMessages) {
+          appendTranscript(binding.sessionId, message);
+          await maybeUpdateTaskFromMessage(binding, message);
+        }
       }
 
       for (const event of normalizedTurn.events) {
@@ -186,6 +221,90 @@ const server = http.createServer(async (request, response) => {
         status: finalizedRun.status,
         eventCount: events.length,
         eventTypes: events.map((event) => event.type),
+      });
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/openclaw/hook/recall") {
+      const body = await readJson(request);
+      const binding = await ensureBinding(body);
+      const prompt = typeof body.prompt === "string" && body.prompt.trim()
+        ? body.prompt.trim()
+        : resolvePromptText(body, Array.isArray(body.messages) ? body.messages : []);
+      const contextMode = resolveContextMode(body);
+      const systemContextResult = await buildOpenClawSystemContext({
+        binding,
+        body,
+        prompt,
+        messages: Array.isArray(body.messages) ? body.messages : [],
+        contextMode,
+      });
+      writeJson(response, 200, {
+        ok: true,
+        prependContext: "",
+        appendSystemContext: systemContextResult.result.systemText,
+        workingStateId: systemContextResult.result.workingStateId,
+        snapshotId: systemContextResult.result.snapshotId,
+      });
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/openclaw/hook/agent-end") {
+      const body = await readJson(request);
+      let binding = await ensureBinding(body);
+      if (body.success === false) {
+        binding = await cancelPendingRun(binding, "openclaw_agent_end_failed");
+        writeJson(response, 200, { ok: true, captured: false, reason: "agent failed", binding });
+        return;
+      }
+      if (!binding.pendingRunId) {
+        writeJson(response, 200, { ok: true, captured: false, reason: "no pending context-engine run", binding });
+        return;
+      }
+      const preparedResult = await ensurePreparedRun(binding, body);
+      binding = preparedResult.binding;
+      const normalizedTurn = normalizeOpenClawAfterTurn({
+        run: {
+          workspaceId: binding.workspaceId,
+          sessionId: binding.sessionId,
+          taskId: binding.taskId,
+          runId: preparedResult.run.id,
+        },
+        turn: {
+          sessionId: typeof body.sessionId === "string" ? body.sessionId : binding.sessionRef,
+          sessionKey: typeof body.sessionKey === "string" ? body.sessionKey : binding.sessionRef,
+          messages: Array.isArray(body.messages) ? body.messages : [],
+          prePromptMessageCount: typeof body.prePromptMessageCount === "number" ? body.prePromptMessageCount : 0,
+          originalUserText: typeof body.originalUserText === "string" ? body.originalUserText : undefined,
+          originalUserMessageCount: typeof body.originalUserMessageCount === "number" ? body.originalUserMessageCount : undefined,
+        },
+      });
+      if (normalizedTurn.finalize.status === "completed") {
+        for (const message of normalizedTurn.newMessages) {
+          appendTranscript(binding.sessionId, message);
+          await maybeUpdateTaskFromMessage(binding, message);
+        }
+      }
+      for (const event of normalizedTurn.events) {
+        await platform.runtime.bridge.ingestEvent({
+          runId: preparedResult.run.id,
+          rawEvent: event,
+          normalizeEvent: (rawEvent) => rawEvent,
+        });
+      }
+      const finalizedRun = await platform.runtime.bridge.finalizeRun({
+        runId: preparedResult.run.id,
+        status: normalizedTurn.finalize.status,
+        reason: normalizedTurn.finalize.reason,
+        error: normalizedTurn.finalize.error,
+      });
+      binding = clearPendingRun(binding);
+      writeJson(response, 200, {
+        ok: true,
+        captured: normalizedTurn.finalize.status === "completed",
+        binding,
+        runId: finalizedRun.id,
+        status: finalizedRun.status,
       });
       return;
     }
@@ -224,6 +343,81 @@ const server = http.createServer(async (request, response) => {
       return;
     }
 
+    if (request.method === "POST" && url.pathname === "/v1/openclaw/memory/search") {
+      const body = await readJson(request);
+      const binding = await ensureBinding(body);
+      const query = typeof body.query === "string" ? body.query.trim() : "";
+      if (!query) {
+        writeJson(response, 400, { error: { code: "BAD_REQUEST", message: "query is required" } });
+        return;
+      }
+      const result = await client.experimental.memory.search({
+        anchor: {
+          workspaceId: binding.workspaceId,
+          userId: USER_ID,
+          sessionId: binding.sessionId,
+          taskId: binding.taskId,
+        },
+        queryText: query,
+        maxResults: normalizeLimit(body.limit, 5, 20),
+      });
+      writeJson(response, 200, {
+        ok: true,
+        query,
+        results: result.hits.map((hit) => ({
+          id: hit.record.id,
+          title: hit.record.title,
+          summary: hit.record.summary,
+          content: hit.record.content,
+          kind: hit.record.kind,
+          layer: hit.record.layer,
+          channel: hit.record.channel,
+          scope: hit.record.scope,
+          score: hit.finalScore,
+          updatedAt: hit.record.updatedAt,
+        })),
+        namespacesSearched: result.namespacesSearched,
+      });
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/openclaw/conversation/search") {
+      const body = await readJson(request);
+      const binding = await ensureBinding(body);
+      const query = typeof body.query === "string" ? body.query.trim() : "";
+      if (!query) {
+        writeJson(response, 400, { error: { code: "BAD_REQUEST", message: "query is required" } });
+        return;
+      }
+      const hits = searchTranscriptMessages({
+        messages: transcripts.get(binding.sessionId) || [],
+        query,
+        limit: normalizeLimit(body.limit, 5, 20),
+      });
+      writeJson(response, 200, { ok: true, query, results: hits });
+      return;
+    }
+
+    if (request.method === "POST" && url.pathname === "/v1/openclaw/canvas/read") {
+      const body = await readJson(request);
+      const binding = await ensureBinding(body);
+      const canvas = taskCanvasesBySession.get(binding.sessionId);
+      writeJson(response, 200, {
+        ok: true,
+        canvas: canvas ? {
+          id: canvas.id,
+          summary: body.compact === false ? canvas.summary : canvas.compactSummary,
+          mermaid: body.compact === false ? canvas.mermaid : canvas.compactMermaid,
+          sourceGraphNodeIds: canvas.sourceGraphNodeIds,
+          sourceToolResultRefs: canvas.sourceToolResultRefs,
+          sourceEvidenceRefs: canvas.sourceEvidenceRefs,
+          omittedSourceRefs: canvas.omittedSourceRefs,
+          updatedAt: canvas.updatedAt,
+        } : null,
+      });
+      return;
+    }
+
     if (request.method === "GET" && url.pathname === "/v1/openclaw/state") {
       writeJson(response, 200, {
         ok: true,
@@ -234,6 +428,10 @@ const server = http.createServer(async (request, response) => {
         events: [...store.events.entries()],
         memories: [...memorySubsystem.state.records.values()],
         transcripts: [...transcripts.entries()],
+        contextDecisions: [...contextDecisionsBySession.values()].flat(),
+        taskCanvases: [...taskCanvasesBySession.values()],
+        turns: [...turnsBySession.values()],
+        workingStates: [...workingStatesByTurn.values()],
       });
       return;
     }
@@ -452,6 +650,228 @@ async function maybeUpdateTaskFromMessage(binding, message) {
   });
 }
 
+async function buildOpenClawSystemContext(input) {
+  const task = store.getTask(input.binding.taskId);
+  const runtimeMessages = normalizeRuntimeMessages(input.messages);
+  const evidenceRefs = deriveOpenClawEvidenceRefs(input, runtimeMessages);
+  const existingTurn = turnsBySession.get(input.binding.sessionId);
+  const existingWorkingState = existingTurn ? workingStatesByTurn.get(existingTurn.turnId) : undefined;
+  const result = await buildSystemContextForCall({
+    request: {
+      version: "1",
+      workspacePath: input.binding.workspaceDir,
+      sessionId: input.binding.sessionId,
+      taskId: input.binding.taskId,
+      model: typeof input.body.model === "string" ? input.body.model : undefined,
+      callId: typeof input.body.callId === "string" ? input.body.callId : undefined,
+      messageId: latestRuntimeUserMessageId(runtimeMessages),
+      contextMode: input.contextMode,
+      loadingProfile: resolveContextLoadingProfile(input.body),
+      metadata: {
+        openclawSessionRef: input.binding.sessionRef,
+      },
+    },
+    workspaceId: input.binding.workspaceId,
+    sessionId: input.binding.sessionId,
+    taskId: input.binding.taskId,
+    taskTitle: task?.title,
+    taskObjective: task?.objective ?? input.prompt,
+    taskSummary: task?.objective ? `Current OpenClaw task objective: ${task.objective}` : undefined,
+    recentMessages: runtimeMessages.map((message) => ({
+      id: message.id,
+      role: message.role,
+      content: message.content,
+    })),
+    failureHints: evidenceRefs.filter((evidence) => evidence.kind === "failure").map((evidence) => evidence.claim),
+    evidenceRefs,
+    existingTurn,
+    existingWorkingState,
+  });
+  if (result.internal?.turn) {
+    turnsBySession.set(input.binding.sessionId, result.internal.turn);
+  }
+  if (result.internal?.workingState) {
+    workingStatesByTurn.set(result.internal.workingState.turnId, result.internal.workingState);
+  }
+  return {
+    result,
+    runtimeMessages,
+    evidenceRefs,
+    graphSummaries: deriveOpenClawGraphSummaries(input, runtimeMessages, evidenceRefs),
+  };
+}
+
+function buildOpenClawContextDecision(input) {
+  const task = store.getTask(input.binding.taskId);
+  const runtimeMessages = input.systemContext?.runtimeMessages ?? normalizeRuntimeMessages(input.messages);
+  const evidenceRefs = input.systemContext?.evidenceRefs ?? deriveOpenClawEvidenceRefs(input, runtimeMessages);
+  const graphSummaries = input.systemContext?.graphSummaries ?? deriveOpenClawGraphSummaries(input, runtimeMessages, evidenceRefs);
+  const workingState = input.systemContext?.result.internal?.workingState;
+  const snapshot = input.systemContext?.result.internal?.snapshot;
+  const previewFrame = buildContextFrame({
+    workspaceId: input.binding.workspaceId,
+    sessionId: input.binding.sessionId,
+    taskId: input.binding.taskId,
+    turnId: input.prepared.run.id,
+    promptCallId: input.prepared.run.id,
+    adapter: {
+      runtime: "openclaw",
+      canOwnAssemble: true,
+      canModifyMessages: true,
+      canModifySystem: true,
+      hasAfterTurn: true,
+      canCompact: false,
+    },
+    desiredMode: input.contextMode,
+    taskObjective: task?.objective ?? input.prompt,
+    workingState,
+    snapshot,
+    evidenceRefs,
+    toolResultRefs: [],
+    graphSummaries,
+    runtimeMessages,
+    strategySignals: {
+      replaceBehavior: input.contextMode === "replace" ? "guarded" : "inject",
+      priorCallCount: (transcripts.get(input.binding.sessionId) ?? []).length,
+      adapterHookConfidence: 0.9,
+    },
+    tokenEstimates: {
+      native: estimateMessages(input.messages),
+      selectedNative: input.contextMode === "replace"
+        ? estimateMessages(selectReplaceMessages(input.messages, input.prompt))
+        : estimateMessages(input.messages),
+      injected: estimateTokens(input.prepared.prompt.systemPrompt),
+    },
+  });
+  const previewDecision = decideContextOperation(previewFrame);
+  const existingCanvas = taskCanvasesBySession.get(input.binding.sessionId);
+  const projection = buildTaskCanvasProjection({
+    binding: input.binding,
+    existingCanvasId: existingCanvas?.id,
+    task,
+    workingState,
+    evidence: evidenceRefs,
+    graphSummaries,
+    toolRefs: [],
+    selectedSourceRefs: selectedSourceRefsFromDecision(previewDecision),
+  });
+  taskCanvasesBySession.set(input.binding.sessionId, projection.canvas);
+
+  const finalFrame = buildContextFrame({
+    ...previewFrame,
+    activeCanvas: projection.canvas,
+    tokenEstimates: {
+      ...previewFrame.tokenEstimates,
+      injected: estimateTokens([
+        input.prepared.prompt.systemPrompt,
+        renderOpenClawCanvasAddition(projection.canvas),
+      ].filter(Boolean).join("\n\n")),
+    },
+  });
+  const contextDecision = decideContextOperation(finalFrame);
+  const decisions = contextDecisionsBySession.get(input.binding.sessionId) ?? [];
+  contextDecisionsBySession.set(input.binding.sessionId, [...decisions, contextDecision].slice(-200));
+  return {
+    contextDecision,
+    activeCanvas: projection.canvas,
+  };
+}
+
+function normalizeRuntimeMessages(messages) {
+  return (Array.isArray(messages) ? messages : [])
+    .filter((message) => isRecord(message) && typeof message.role === "string")
+    .map((message, index) => ({
+      id: typeof message.id === "string" ? message.id : `openclaw_msg_${index}`,
+      index,
+      role: message.role,
+      content: stringifyOpenClawContent(message.content),
+      tokenEstimate: estimateTokens(stringifyOpenClawContent(message.content)),
+    }));
+}
+
+function latestRuntimeUserMessageId(messages) {
+  return [...messages].reverse().find((message) => message.role === "user")?.id;
+}
+
+function deriveOpenClawEvidenceRefs(input, runtimeMessages) {
+  const texts = [
+    input.prompt,
+    ...runtimeMessages.map((message) => message.content),
+  ].filter(Boolean);
+  const evidence = [];
+  for (const [index, text] of texts.entries()) {
+    const compact = singleLine(text);
+    if (!compact) {
+      continue;
+    }
+    if (/\b(failed|failure|error|assertionerror|traceback|exception|pytest|test_)\b/i.test(compact)) {
+      evidence.push({
+        id: `openclaw_ev_failure_${shortHash(`${input.binding.sessionId}:${index}:${compact}`)}`,
+        kind: "failure",
+        subject: "openclaw-runtime",
+        claim: compact.slice(0, 260),
+        confidence: 0.78,
+      });
+      continue;
+    }
+    if (/\b(do not|don't|must|never|keep|avoid|constraint|requirement)\b/i.test(compact)) {
+      evidence.push({
+        id: `openclaw_ev_constraint_${shortHash(`${input.binding.sessionId}:${index}:${compact}`)}`,
+        kind: "constraint",
+        subject: "openclaw-user",
+        claim: compact.slice(0, 260),
+        confidence: 0.74,
+      });
+    }
+  }
+  return dedupeById(evidence).slice(-8);
+}
+
+function deriveOpenClawGraphSummaries(input, runtimeMessages, evidenceRefs) {
+  const pathTokens = [
+    input.prompt,
+    ...runtimeMessages.map((message) => message.content),
+  ].join("\n").match(/(?:[A-Za-z]:)?[\\/][^\s'",)]+|(?:[A-Za-z0-9_.-]+\/)+[A-Za-z0-9_.-]+/g) ?? [];
+  return [...new Set(pathTokens)].slice(0, 6).map((filePath) => ({
+    id: `openclaw_graph_${shortHash(`${input.binding.sessionId}:${filePath}`)}`,
+    kind: "active-file",
+    title: filePath,
+    summaryText: evidenceRefs.length
+      ? `OpenClaw active file ${filePath} appears with recent evidence`
+      : `OpenClaw active file ${filePath}`,
+    status: evidenceRefs.some((evidence) => evidence.kind === "failure") ? "failed" : "active",
+  }));
+}
+
+function dedupeById(values) {
+  const seen = new Set();
+  const result = [];
+  for (const value of values) {
+    if (!value?.id || seen.has(value.id)) {
+      continue;
+    }
+    seen.add(value.id);
+    result.push(value);
+  }
+  return result;
+}
+
+function selectedSourceRefsFromDecision(decision) {
+  return new Set((decision?.selectedSources ?? []).map((source) => source.sourceRef).filter(Boolean));
+}
+
+function renderOpenClawCanvasAddition(canvas) {
+  const text = String(canvas?.compactSummary ?? canvas?.summary ?? "").trim();
+  if (!text) {
+    return "";
+  }
+  return [
+    "[CTX_TASK_CANVAS]",
+    text,
+    "[/CTX_TASK_CANVAS]",
+  ].join("\n");
+}
+
 function buildAssembledMessages(input) {
   const platformMessage = {
     role: "system",
@@ -500,6 +920,10 @@ function selectReplaceMessageTail(messages) {
 
 function resolveContextMode(body) {
   return body?.contextMode === "replace" ? "replace" : "inject";
+}
+
+function resolveContextLoadingProfile(body = {}) {
+  return body?.loadingProfile === "minimal" || DEFAULT_CONTEXT_LOADING_PROFILE === "minimal" ? "minimal" : "full";
 }
 
 function resolvePromptText(body, messages) {
@@ -559,6 +983,14 @@ function estimateMessages(messages) {
   return Math.ceil(messages.map((message) => stringifyOpenClawContent(message?.content)).join("\n").length / 4);
 }
 
+function estimateTokens(text) {
+  return Math.ceil(String(text || "").length / 4);
+}
+
+function singleLine(value) {
+  return String(value ?? "").replace(/\s+/g, " ").trim();
+}
+
 function isRecord(value) {
   return typeof value === "object" && value !== null;
 }
@@ -569,6 +1001,62 @@ function shortHash(value) {
 
 function summarize(text) {
   return String(text).replace(/\s+/g, " ").trim().slice(0, 80) || "OpenClaw task";
+}
+
+function normalizeLimit(value, fallback, max) {
+  const numeric = Number(value);
+  if (!Number.isFinite(numeric) || numeric <= 0) {
+    return fallback;
+  }
+  return Math.min(max, Math.max(1, Math.trunc(numeric)));
+}
+
+function searchTranscriptMessages(input) {
+  const tokens = tokenizeSearch(input.query);
+  const scored = [];
+  for (const [index, message] of input.messages.entries()) {
+    const content = stringifyOpenClawContent(message?.content).trim();
+    if (!content) {
+      continue;
+    }
+    const score = scoreText(content, tokens);
+    if (tokens.length > 0 && score <= 0) {
+      continue;
+    }
+    scored.push({
+      index,
+      role: typeof message.role === "string" ? message.role : "unknown",
+      content,
+      score,
+      timestamp: message.timestamp,
+    });
+  }
+  return scored
+    .sort((left, right) => right.score - left.score || right.index - left.index)
+    .slice(0, input.limit);
+}
+
+function scoreText(text, tokens) {
+  if (tokens.length === 0) {
+    return 1;
+  }
+  const haystack = text.toLowerCase();
+  let matches = 0;
+  for (const token of tokens) {
+    if (haystack.includes(token)) {
+      matches += 1;
+    }
+  }
+  return matches / tokens.length;
+}
+
+function tokenizeSearch(text) {
+  return String(text || "")
+    .toLowerCase()
+    .replace(/[^a-z0-9_\u4e00-\u9fa5./-]+/g, " ")
+    .split(/\s+/)
+    .map((token) => token.trim())
+    .filter((token) => token.length >= 2);
 }
 
 async function readJson(request) {

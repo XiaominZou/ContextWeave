@@ -71,8 +71,16 @@ export async function launchOpenCodeUsageProxy(input: LaunchOpenCodeUsageProxyIn
         statusCode: upstream.status,
         usage,
       });
-      response.end();
+      if (!response.writableEnded) {
+        response.end();
+      }
     } catch (error) {
+      if (response.headersSent) {
+        if (!response.writableEnded) {
+          response.destroy(error instanceof Error ? error : undefined);
+        }
+        return;
+      }
       response.writeHead(502, { "content-type": "application/json" });
       response.end(JSON.stringify({
         error: {

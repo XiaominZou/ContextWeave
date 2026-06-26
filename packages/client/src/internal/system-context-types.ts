@@ -11,6 +11,7 @@ export interface BuildSystemContextRequestV1 {
   callId?: string;
   messageId?: string;
   contextMode?: "inject" | "replace";
+  loadingProfile?: "full" | "minimal";
   nativeSystem?: string[];
   requestStartedAt?: string;
   metadata?: Record<string, string>;
@@ -31,6 +32,7 @@ export interface BuildSystemContextResultV1 {
     total: number;
   };
   debug: {
+    loadingProfile: "full" | "minimal";
     recentRawSpanIds: string[];
     expandedSliceIds: string[];
     longRangeFoldIds: string[];
@@ -123,6 +125,18 @@ export interface WorkingStateV1 {
     confidence: number;
     derivedFrom: string[];
   };
+  goalModel?: {
+    rootGoal: string;
+    currentSubgoal?: string;
+    doneCriteria: string[];
+    driftSignals: Array<{
+      kind: "continuity" | "possible-drift" | "explicit-pivot";
+      text: string;
+      confidence: number;
+      sourceRef?: string;
+      observedAt: string;
+    }>;
+  };
   activeConstraints: BeliefItemV1[];
   activeTodos: Array<BeliefItemV1 & { title: string; status: "pending" | "in_progress" | "blocked" | "completed" }>;
   suppressedTopics: BeliefItemV1[];
@@ -143,7 +157,9 @@ export interface WorkingStatePatchV1 {
     userGoal: string;
     confidence: number;
     derivedFrom: string[];
+    driftKind?: "continuity" | "possible-drift" | "explicit-pivot";
   };
+  updateGoalModel?: Partial<NonNullable<WorkingStateV1["goalModel"]>>;
   addConstraints?: BeliefItemV1[];
   addSuppressedTopics?: BeliefItemV1[];
   addOpenQuestions?: BeliefItemV1[];

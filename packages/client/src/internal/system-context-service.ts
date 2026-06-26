@@ -94,7 +94,8 @@ export async function buildSystemContextForCall(input: BuildSystemContextForCall
     longRangeFolds: folded.selectedLongRangeFolds,
     evidenceRefs: input.evidenceRefs ?? [],
   });
-  const systemText = renderContextSnapshot(snapshot);
+  const loadingProfile = normalizeLoadingProfile(input.request.loadingProfile);
+  const systemText = renderContextSnapshot(snapshot, { loadingProfile });
 
   return {
     version: "1",
@@ -111,6 +112,7 @@ export async function buildSystemContextForCall(input: BuildSystemContextForCall
       total: snapshot.tokenUsage.total,
     },
     debug: {
+      loadingProfile,
       recentRawSpanIds: recentRaw.map((span) => span.id),
       expandedSliceIds: folded.expandedSlices.map((slice) => slice.id),
       longRangeFoldIds: folded.selectedLongRangeFolds.map((fold) => fold.id),
@@ -126,9 +128,16 @@ export async function buildSystemContextForCall(input: BuildSystemContextForCall
   };
 }
 
-export function renderContextSnapshot(snapshot: ContextSnapshotV2): string {
+export function renderContextSnapshot(
+  snapshot: ContextSnapshotV2,
+  options: { loadingProfile?: "full" | "minimal" } = {},
+): string {
+  const loadingProfile = normalizeLoadingProfile(options.loadingProfile);
   const sections: string[] = [];
   sections.push(renderSection("CURRENT INTENT", snapshot.hardSections));
+  if (loadingProfile === "minimal") {
+    return sections.filter(Boolean).join("\n\n");
+  }
   if (snapshot.recentRawBlocks.length) {
     sections.push(renderSection("RECENT RAW", snapshot.recentRawBlocks));
   }
@@ -151,6 +160,10 @@ function renderSection(title: string, blocks: ContextBlock[]): string {
 
 function estimateTokens(value: string): number {
   return Math.max(1, Math.ceil(value.trim().length / 4));
+}
+
+function normalizeLoadingProfile(value: unknown): "full" | "minimal" {
+  return value === "minimal" ? "minimal" : "full";
 }
 
 function detectIntentDrift(input: {

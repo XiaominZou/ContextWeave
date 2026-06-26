@@ -279,4 +279,62 @@ describe("system context service", () => {
     expect(result.systemText).not.toContain("[OPENCODE NATIVE RUNTIME CONTRACT]");
     expect(result.systemText).not.toContain("Inspect files before editing.");
   });
+
+  test("minimal loading profile renders only hard anchors while retaining full internal snapshot", async () => {
+    const result = await buildSystemContextForCall({
+      request: {
+        version: "1",
+        workspacePath: "/workspace/demo",
+        sessionId: "sess_minimal",
+        taskId: "task_minimal",
+        messageId: "msg_minimal",
+        contextMode: "inject",
+        loadingProfile: "minimal",
+      },
+      workspaceId: "ws_minimal",
+      sessionId: "sess_minimal",
+      taskId: "task_minimal",
+      taskTitle: "Fix focused bug",
+      taskObjective: "Fix src/app.py without touching unrelated files.",
+      taskSummary: "The active issue is in src/app.py.",
+      runSummaries: [
+        { id: "run_prev", summary: "Previous run inspected src/other.py and produced a long note." },
+      ],
+      recentMessages: [
+        { id: "msg_minimal", role: "user", content: "Fix src/app.py without touching unrelated files." },
+        { id: "msg_assistant", role: "assistant", content: "I inspected src/app.py and src/other.py." },
+      ],
+      evidenceRefs: [
+        {
+          id: "evid_minimal",
+          kind: "constraint",
+          subject: "user",
+          claim: "Do not touch unrelated files.",
+          confidence: 0.9,
+        },
+      ],
+      longRangeFolds: [
+        {
+          version: "1",
+          id: "lfold_minimal",
+          workspaceId: "ws_minimal",
+          sessionId: "sess_minimal",
+          taskId: "task_minimal",
+          generatedAt: new Date().toISOString(),
+          intentSummary: "Earlier app.py work",
+          foldedSummary: "Earlier work discussed src/app.py in detail.",
+          sourceBlockRefs: ["old_msg_1"],
+          sourceTurnIds: ["old_turn_1"],
+        },
+      ],
+    });
+
+    expect(result.debug.loadingProfile).toBe("minimal");
+    expect(result.systemText).toContain("[CURRENT INTENT]");
+    expect(result.systemText).toContain("Fix src/app.py");
+    expect(result.systemText).not.toContain("[RECENT RAW]");
+    expect(result.systemText).not.toContain("[SESSION-EXPANDED CONTEXT]");
+    expect(result.systemText).not.toContain("[FOLDED LONG-RANGE CONTEXT]");
+    expect(result.internal?.snapshot.recentRawBlocks.length).toBeGreaterThan(0);
+  });
 });

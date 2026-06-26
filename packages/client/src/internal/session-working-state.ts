@@ -52,6 +52,12 @@ function buildInitialWorkingState(input: BuildOrRefreshWorkingStateInput): Worki
       confidence: 0.8,
       derivedFrom: input.observations.map((observation) => observation.sourceRef ?? observation.text),
     },
+    goalModel: {
+      rootGoal: goal,
+      currentSubgoal: goal,
+      doneCriteria: inferDoneCriteria(input.observations, evidenceRefs),
+      driftSignals: [],
+    },
     activeConstraints: [
       ...toBeliefItems(input.observations.filter((observation) => observation.kind === "constraint")),
       ...toBeliefItemsFromEvidence(evidenceRefs.filter((evidence) => evidence.kind === "constraint"), now),
@@ -88,10 +94,23 @@ function buildWorkingStatePatch(
   const patch: WorkingStatePatchV1 = {};
   const goal = observations.find((observation) => observation.kind === "user-goal");
   if (goal) {
+    const driftKind = classifyGoalDrift(goal.text);
     patch.updateIntent = {
       userGoal: goal.text,
       confidence: goal.confidence,
       derivedFrom: [goal.sourceRef ?? goal.text],
+      driftKind,
+    };
+    patch.updateGoalModel = {
+      currentSubgoal: goal.text,
+      rootGoal: driftKind === "explicit-pivot" ? goal.text : undefined,
+      driftSignals: [{
+        kind: driftKind,
+        text: goal.text,
+        confidence: goal.confidence,
+        sourceRef: goal.sourceRef,
+        observedAt: goal.observedAt,
+      }],
     };
   }
   const constraints = toBeliefItems(observations.filter((observation) => observation.kind === "constraint"), now);
@@ -140,6 +159,7 @@ function buildWorkingStatePatch(
 
 function patchWorkingState(state: WorkingStateV1, patch: WorkingStatePatchV1, now?: string): WorkingStateV1 {
   const updatedAt = now ?? new Date().toISOString();
+  const nextGoalModel = patchGoalModel(state.goalModel, patch, updatedAt);
   return {
     ...state,
     generatedAt: updatedAt,
@@ -164,7 +184,55 @@ function patchWorkingState(state: WorkingStateV1, patch: WorkingStatePatchV1, no
       ...state.recentFailureHints,
       ...(patch.addOpenQuestions ?? []).map((item) => item.text),
     ],
+    goalModel: nextGoalModel,
   };
+}
+
+function patchGoalModel(
+  existing: WorkingStateV1["goalModel"],
+  patch: WorkingStatePatchV1,
+  now: string,
+): WorkingStateV1["goalModel"] | undefined {
+  if (!existing && !patch.updateIntent) {
+    return undefined;
+  }
+  const rootGoal = patch.updateGoalModel?.rootGoal ?? existing?.rootGoal ?? patch.updateIntent?.userGoal ?? "Continue current task";
+  const doneCriteria = [
+    ...(existing?.doneCriteria ?? []),
+    ...(patch.updateGoalModel?.doneCriteria ?? []),
+  ].filter(Boolean).slice(-8);
+  const driftSignals = [
+    ...(existing?.driftSignals ?? []),
+    ...(patch.updateGoalModel?.driftSignals ?? []),
+  ].slice(-12);
+  return {
+    rootGoal,
+    currentSubgoal: patch.updateGoalModel?.currentSubgoal ?? existing?.currentSubgoal ?? patch.updateIntent?.userGoal,
+    doneCriteria,
+    driftSignals: driftSignals.map((signal) => ({ ...signal, observedAt: signal.observedAt ?? now })),
+  };
+}
+
+function classifyGoalDrift(goal: string): "continuity" | "possible-drift" | "explicit-pivot" {
+  if (/\b(instead|switch|change|new task|move on|stop|forget|ignore previous|rather than)\b/i.test(goal)) {
+    return "explicit-pivot";
+  }
+  if (/\b(now|next|then|also|continue|keep|still)\b/i.test(goal)) {
+    return "continuity";
+  }
+  return "possible-drift";
+}
+
+function inferDoneCriteria(observations: ObservationV1[], evidenceRefs: SystemContextEvidenceRefV1[]): string[] {
+  const criteria = [
+    ...observations
+      .filter((observation) => observation.kind === "constraint")
+      .map((observation) => observation.text),
+    ...evidenceRefs
+      .filter((evidence) => evidence.kind === "constraint")
+      .map((evidence) => evidence.claim),
+  ];
+  return [...new Set(criteria)].slice(-6);
 }
 
 function toBeliefItems(observations: ObservationV1[], now?: string): BeliefItemV1[] {

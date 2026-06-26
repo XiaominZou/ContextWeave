@@ -3,6 +3,7 @@ import { constants as fsConstants } from "node:fs";
 import { homedir, tmpdir } from "node:os";
 import path from "node:path";
 import { cp, mkdtemp, mkdir, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import type { McpServerConfig } from "@ctx/adapter-kit";
 
 const OPENCODE_DIRNAME = "opencode";
 const OPENCODE_CONFIG_FILENAME = "opencode.json";
@@ -45,6 +46,7 @@ export async function prepareTransparentPluginOverlay(input: {
   platformContext: string;
   policy: "inject" | "replace";
   env: NodeJS.ProcessEnv;
+  mcpServers?: McpServerConfig[];
 }): Promise<OpenCodeTransparentPluginSetup> {
   const root = await mkdtemp(path.join(tmpdir(), "ctx-opencode-plugin-"));
   const configHome = path.join(root, "config");
@@ -61,12 +63,14 @@ export async function prepareTransparentPluginOverlay(input: {
   const pluginList = Array.isArray(existingConfig.plugin)
     ? existingConfig.plugin.filter((value): value is string => typeof value === "string")
     : [];
+  const nextMcp = mergeMcpServers(existingConfig.mcp, input.mcpServers ?? []);
 
   await writeFile(targetPluginPath, PLATFORM_PLUGIN_SOURCE, "utf8");
 
   const mergedConfig = {
     ...existingConfig,
-    plugin: dedupeStrings([...pluginList, targetPluginPath]),
+    plugin: input.platformContext.trim() ? dedupeStrings([...pluginList, targetPluginPath]) : pluginList,
+    ...(Object.keys(nextMcp).length ? { mcp: nextMcp } : {}),
   };
 
   await writeFile(targetConfigPath, `${JSON.stringify(mergedConfig, null, 2)}\n`, "utf8");
@@ -83,6 +87,27 @@ export async function prepareTransparentPluginOverlay(input: {
       await rm(root, { recursive: true, force: true });
     },
   };
+}
+
+function mergeMcpServers(existing: unknown, servers: McpServerConfig[]): Record<string, unknown> {
+  const merged = isRecord(existing) ? { ...existing } : {};
+  for (const server of dedupeMcpServersByName(servers)) {
+    merged[server.name] = {
+      type: "local",
+      command: [server.command, ...(server.args ?? [])],
+      environment: server.env,
+      enabled: true,
+    };
+  }
+  return merged;
+}
+
+function dedupeMcpServersByName(servers: McpServerConfig[]): McpServerConfig[] {
+  const deduped = new Map<string, McpServerConfig>();
+  for (const server of servers) {
+    deduped.set(server.name, server);
+  }
+  return [...deduped.values()];
 }
 
 async function loadExistingConfig(configPath: string): Promise<Record<string, unknown>> {

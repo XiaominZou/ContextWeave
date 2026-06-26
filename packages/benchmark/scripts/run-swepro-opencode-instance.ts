@@ -1,5 +1,6 @@
 import { spawn, spawnSync } from "node:child_process";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { appendFile, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path, { resolve } from "node:path";
 
 interface SweProRow {
@@ -37,39 +38,68 @@ const variant = sanitizeSegment(args.variant ?? process.env.CTX_BENCHMARK_VARIAN
 const opencodeBin = args.opencode ?? (process.platform === "win32" ? "opencode.cmd" : "opencode");
 const opencodeModel = args.model ?? process.env.CTX_OPENCODE_MODEL ?? "zhipu/GLM-5.1";
 const timeoutMs = readNumber(args["timeout-ms"]) ?? 45 * 60_000;
+const prepareTimeoutMs = readNumber(args["prepare-timeout-ms"]) ?? Math.min(timeoutMs, 10 * 60_000);
+const verifyTimeoutMs = readNumber(args["verify-timeout-ms"]) ?? 10 * 60_000;
+const verifyCommand = args["verify-command"];
 const prepareOnly = args["prepare-only"] === "true";
 const reuseWorkspace = args.reuse === "true";
+const instanceSegment = buildInstanceSegment(instanceId, args["instance-dir-style"]);
+const copyStrategy = normalizeCopyStrategy(args["copy-strategy"]);
 
 const row = await readInstanceRow(datasetPath, instanceId);
-const instanceRoot = resolve(workspaceRoot, variant, sanitizeSegment(instanceId));
+const instanceRoot = resolve(workspaceRoot, variant, instanceSegment);
 const repoDir = resolve(instanceRoot, "repo");
 const cachedRepoDir = resolve(repoCacheRoot, sanitizeSegment(row.repo), row.base_commit);
 assertInside(resolve(workspaceRoot), instanceRoot);
 await mkdir(instanceRoot, { recursive: true });
+const prepareStatePath = resolve(instanceRoot, "prepare-state.jsonl");
 
 if (!reuseWorkspace) {
+  await recordPrepareStep("remove-repo", "start", { repoDir });
   await rm(repoDir, { recursive: true, force: true });
+  await recordPrepareStep("remove-repo", "done", { repoDir });
 }
 if (!await pathExists(repoDir)) {
-  await ensureCachedRepo(row, cachedRepoDir, timeoutMs);
-  await copyDirectory(cachedRepoDir, repoDir);
+  await recordPrepareStep("ensure-cache", "start", { cachedRepoDir });
+  await ensureCachedRepo(row, cachedRepoDir, prepareTimeoutMs);
+  await recordPrepareStep("ensure-cache", "done", { cachedRepoDir });
+  await recordPrepareStep("materialize-cache", "start", { cachedRepoDir, repoDir, copyStrategy });
+  await materializeCachedRepo(cachedRepoDir, repoDir, copyStrategy, prepareTimeoutMs);
+  await recordPrepareStep("materialize-cache", "done", { cachedRepoDir, repoDir, copyStrategy });
 }
 if (!await isSyntheticBaselineRepo(repoDir)) {
+  await recordPrepareStep("configure-checkout", "start", { repoDir });
+  await configureGitCheckout(repoDir, prepareTimeoutMs);
+  await recordPrepareStep("configure-checkout", "done", { repoDir });
   try {
-    await runCommand({ command: "git", args: ["checkout", "--force", row.base_commit], cwd: repoDir, timeoutMs });
+    await recordPrepareStep("checkout", "start", { baseCommit: row.base_commit });
+    await runCommand({ command: "git", args: ["checkout", "--force", row.base_commit], cwd: repoDir, timeoutMs: prepareTimeoutMs });
+    await recordPrepareStep("checkout", "done", { baseCommit: row.base_commit });
   } catch {
-    await runCommandWithRetry({ command: "git", args: ["fetch", "--all", "--tags"], cwd: repoDir, timeoutMs }, 3);
-    await runCommand({ command: "git", args: ["checkout", "--force", row.base_commit], cwd: repoDir, timeoutMs });
+    await recordPrepareStep("checkout", "retry-fetch", { baseCommit: row.base_commit });
+    await runCommandWithRetry({ command: "git", args: ["fetch", "--all", "--tags"], cwd: repoDir, timeoutMs: prepareTimeoutMs }, 3);
+    await configureGitCheckout(repoDir, prepareTimeoutMs);
+    await runCommand({ command: "git", args: ["checkout", "--force", row.base_commit], cwd: repoDir, timeoutMs: prepareTimeoutMs });
+    await recordPrepareStep("checkout", "done", { baseCommit: row.base_commit, afterFetch: true });
   }
 }
-await runCommand({ command: "git", args: ["clean", "-fd"], cwd: repoDir, timeoutMs });
+await recordPrepareStep("clean", "start", { repoDir });
+await runCommand({ command: "git", args: ["clean", "-fd"], cwd: repoDir, timeoutMs: prepareTimeoutMs });
+await recordPrepareStep("clean", "done", { repoDir });
 
 const promptPath = resolve(instanceRoot, "problem_statement.md");
+await recordPrepareStep("write-prompt", "start", { promptPath });
 await writeFile(promptPath, renderPrompt(row), "utf8");
+await recordPrepareStep("write-prompt", "done", { promptPath });
+
+let opencodeRunMeta: { exitCode: number | null; idleCompleted: boolean } = {
+  exitCode: null,
+  idleCompleted: false,
+};
 
 if (!prepareOnly) {
   const probeMode = args.probe === "true";
-  const pureMode = args.pure === "true" || (variant === "native" && args.pure !== "false");
+  const pureMode = args.pure === "true";
   const opencodeArgs = [
     ...(pureMode ? ["--pure"] : []),
     "run",
@@ -97,24 +127,36 @@ if (!prepareOnly) {
     opencodeArgs.push("--file", promptPath);
   }
   try {
+    await recordPrepareStep("opencode", "start", { model: opencodeModel, opencodeBin });
     const output = await runCommand({
       command: opencodeBin,
       args: opencodeArgs,
       cwd: repoDir,
+      env: buildOpenCodeSweProcessEnv(process.env),
       timeoutMs,
       idleAfterOutputMs: readNumber(args["idle-after-output-ms"]),
       allowNonZero: false,
     });
+    opencodeRunMeta = {
+      exitCode: output.exitCode,
+      idleCompleted: output.idleCompleted,
+    };
     await writeFile(resolve(instanceRoot, "opencode.stdout.jsonl"), output.stdout, "utf8");
     await writeFile(resolve(instanceRoot, "opencode.stderr.txt"), output.stderr, "utf8");
+    await recordPrepareStep("opencode", "done", { exitCode: output.exitCode, idleCompleted: output.idleCompleted });
   } catch (error) {
     if (error instanceof CommandExecutionError) {
       await writeFile(resolve(instanceRoot, "opencode.stdout.jsonl"), error.stdout, "utf8");
       await writeFile(resolve(instanceRoot, "opencode.stderr.txt"), error.stderr, "utf8");
     }
+    await recordPrepareStep("opencode", "error", { message: error instanceof Error ? error.message : String(error) });
     throw error;
   }
 }
+
+await recordPrepareStep("normalize-text", "start", { repoDir });
+const normalizedTextFiles = await normalizeChangedTextFiles(repoDir);
+await recordPrepareStep("normalize-text", "done", { normalizedTextFiles });
 
 const diff = (await runCommand({
   command: "git",
@@ -123,7 +165,7 @@ const diff = (await runCommand({
   timeoutMs: 60_000,
 })).stdout;
 
-const predDir = resolve(predRoot, variant, instanceId);
+const predDir = resolve(predRoot, variant, instanceSegment);
 assertInside(resolve(predRoot), predDir);
 await mkdir(predDir, { recursive: true });
 const predPath = resolve(predDir, `${instanceId}.pred`);
@@ -138,8 +180,16 @@ await writeFile(
   "utf8",
 );
 
+const verifier = await runVerifierIfRequested({
+  command: verifyCommand,
+  cwd: repoDir,
+  instanceRoot,
+  timeoutMs: verifyTimeoutMs,
+  enabled: !prepareOnly,
+});
+
 process.stdout.write(JSON.stringify({
-  ok: true,
+  ok: !(opencodeRunMeta.idleCompleted && Buffer.byteLength(diff) === 0),
   instanceId,
   variant,
   repo: row.repo,
@@ -147,10 +197,23 @@ process.stdout.write(JSON.stringify({
   promptPath,
   predPath,
   patchBytes: Buffer.byteLength(diff),
+  opencodeExitCode: opencodeRunMeta.exitCode,
+  idleCompleted: opencodeRunMeta.idleCompleted,
+  verifierStatus: verifier.status,
+  verifierCommand: verifier.command,
+  verifierExitCode: verifier.exitCode,
+  verifierStdoutPath: verifier.stdoutPath,
+  verifierStderrPath: verifier.stderrPath,
   prepareOnly,
+  prepareStatePath,
+  copyStrategy,
+  normalizedTextFiles,
   model: opencodeModel,
 }, null, 2));
 process.stdout.write("\n");
+if (opencodeRunMeta.idleCompleted && Buffer.byteLength(diff) === 0) {
+  process.exitCode = 2;
+}
 
 function renderPrompt(row: SweProRow): string {
   return [
@@ -175,6 +238,47 @@ function renderPrompt(row: SweProRow): string {
   ].filter((line) => line !== undefined).join("\n");
 }
 
+function buildInstanceSegment(instanceId: string, style: string | undefined): string {
+  if (style === "full") {
+    return sanitizeSegment(instanceId);
+  }
+  if (style === "short" || process.platform === "win32") {
+    const readable = sanitizeSegment(
+      instanceId
+        .replace(/^instance_/, "")
+        .split("-v")[0] ?? instanceId,
+    ).slice(0, 42);
+    const digest = createHash("sha1").update(instanceId).digest("hex").slice(0, 10);
+    return `${readable}-${digest}`;
+  }
+  return sanitizeSegment(instanceId);
+}
+
+function normalizeCopyStrategy(value: string | undefined): "git" | "cp" {
+  if (value === "cp") {
+    return "cp";
+  }
+  if (value === "git") {
+    return "git";
+  }
+  return process.platform === "win32" ? "git" : "cp";
+}
+
+async function recordPrepareStep(
+  step: string,
+  status: string,
+  extra: Record<string, unknown> = {},
+): Promise<void> {
+  await appendFile(prepareStatePath, JSON.stringify({
+    at: new Date().toISOString(),
+    instanceId,
+    variant,
+    step,
+    status,
+    ...extra,
+  }) + "\n", "utf8");
+}
+
 async function readInstanceRow(filePath: string, id: string): Promise<SweProRow> {
   const text = await readFile(filePath, "utf8");
   for (const line of text.split(/\r?\n/)) {
@@ -193,6 +297,7 @@ async function runCommand(input: {
   command: string;
   args: string[];
   cwd: string;
+  env?: NodeJS.ProcessEnv;
   timeoutMs: number;
   idleAfterOutputMs?: number;
   allowNonZero?: boolean;
@@ -200,7 +305,7 @@ async function runCommand(input: {
   const commandSpec = buildSpawnCommand(input.command, input.args);
   const child = spawn(commandSpec.command, commandSpec.args, {
     cwd: input.cwd,
-    env: process.env,
+    env: input.env ?? process.env,
     stdio: ["ignore", "pipe", "pipe"],
     windowsHide: true,
   });
@@ -262,6 +367,89 @@ async function runCommand(input: {
   return result;
 }
 
+function buildOpenCodeSweProcessEnv(baseEnv: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...baseEnv };
+  for (const key of Object.keys(env)) {
+    const upper = key.toUpperCase();
+    if (
+      upper === "PYTHONPATH"
+      || upper === "PYTHONHOME"
+      || upper === "VIRTUAL_ENV"
+      || upper === "CONDA_PREFIX"
+      || upper === "CONDA_DEFAULT_ENV"
+      || upper === "PYTEST_ADDOPTS"
+      || upper === "PYTEST_PLUGINS"
+    ) {
+      delete env[key];
+    }
+  }
+  env.PYTHONNOUSERSITE = "1";
+  env.PIP_DISABLE_PIP_VERSION_CHECK = env.PIP_DISABLE_PIP_VERSION_CHECK ?? "1";
+  return env;
+}
+
+async function runVerifierIfRequested(input: {
+  command: string | undefined;
+  cwd: string;
+  instanceRoot: string;
+  timeoutMs: number;
+  enabled: boolean;
+}): Promise<{
+  status: "not_run" | "passed" | "failed" | "error";
+  command?: string;
+  exitCode?: number | null;
+  stdoutPath?: string;
+  stderrPath?: string;
+}> {
+  if (!input.enabled || !input.command) {
+    return { status: "not_run" };
+  }
+  const stdoutPath = resolve(input.instanceRoot, "verify.stdout.txt");
+  const stderrPath = resolve(input.instanceRoot, "verify.stderr.txt");
+  try {
+    const output = await runShellSnippet({
+      command: input.command,
+      cwd: input.cwd,
+      timeoutMs: input.timeoutMs,
+      allowNonZero: true,
+    });
+    await writeFile(stdoutPath, output.stdout, "utf8");
+    await writeFile(stderrPath, output.stderr, "utf8");
+    return {
+      status: output.exitCode === 0 ? "passed" : "failed",
+      command: input.command,
+      exitCode: output.exitCode,
+      stdoutPath,
+      stderrPath,
+    };
+  } catch (error) {
+    await writeFile(stdoutPath, error instanceof CommandExecutionError ? error.stdout : "", "utf8");
+    await writeFile(stderrPath, error instanceof CommandExecutionError ? error.stderr : error instanceof Error ? error.message : String(error), "utf8");
+    return {
+      status: "error",
+      command: input.command,
+      exitCode: error instanceof CommandExecutionError ? error.exitCode : null,
+      stdoutPath,
+      stderrPath,
+    };
+  }
+}
+
+async function runShellSnippet(input: {
+  command: string;
+  cwd: string;
+  timeoutMs: number;
+  allowNonZero?: boolean;
+}): Promise<{ stdout: string; stderr: string; exitCode: number | null; idleCompleted: boolean }> {
+  return await runCommand({
+    command: process.platform === "win32" ? (process.env.ComSpec ?? "cmd.exe") : "sh",
+    args: process.platform === "win32" ? ["/d", "/s", "/c", input.command] : ["-lc", input.command],
+    cwd: input.cwd,
+    timeoutMs: input.timeoutMs,
+    allowNonZero: input.allowNonZero,
+  });
+}
+
 function killProcessTree(pid: number | undefined): void {
   if (!pid) {
     return;
@@ -316,6 +504,7 @@ async function ensureCachedRepo(row: SweProRow, targetDir: string, timeoutMs: nu
       },
       3,
     );
+    await configureGitCheckout(tempDir, timeoutMs);
     await runCommand({ command: "git", args: ["checkout", "--force", row.base_commit], cwd: tempDir, timeoutMs });
     await runCommand({ command: "git", args: ["clean", "-fd"], cwd: tempDir, timeoutMs });
     const { rename } = await import("node:fs/promises");
@@ -365,10 +554,14 @@ async function ensureCachedRepoFromGitHubZip(row: SweProRow, targetDir: string, 
   }
 }
 
-async function initializeSyntheticBaselineRepo(repoDir: string, row: SweProRow, timeoutMs: number): Promise<void> {
-  await runCommand({ command: "git", args: ["init"], cwd: repoDir, timeoutMs });
+async function configureGitCheckout(repoDir: string, timeoutMs: number): Promise<void> {
   await runCommand({ command: "git", args: ["config", "core.longpaths", "true"], cwd: repoDir, timeoutMs });
   await runCommand({ command: "git", args: ["config", "core.autocrlf", "false"], cwd: repoDir, timeoutMs });
+}
+
+async function initializeSyntheticBaselineRepo(repoDir: string, row: SweProRow, timeoutMs: number): Promise<void> {
+  await runCommand({ command: "git", args: ["init"], cwd: repoDir, timeoutMs });
+  await configureGitCheckout(repoDir, timeoutMs);
   await runCommand({ command: "git", args: ["add", "-A"], cwd: repoDir, timeoutMs });
   await runCommand({
     command: "git",
@@ -389,6 +582,70 @@ async function initializeSyntheticBaselineRepo(repoDir: string, row: SweProRow, 
 
 async function isSyntheticBaselineRepo(repoDir: string): Promise<boolean> {
   return await pathExists(path.join(repoDir, ".git", "ctx-synthetic-base"));
+}
+
+async function materializeCachedRepo(
+  source: string,
+  target: string,
+  strategy: "git" | "cp",
+  timeoutMs: number,
+): Promise<void> {
+  if (await isSyntheticBaselineRepo(source)) {
+    await recordPrepareStep("materialize-cache", "synthetic-cp", { source, target });
+    await copyDirectory(source, target);
+    return;
+  }
+  if (strategy === "git") {
+    try {
+      await cloneCachedRepo(source, target, timeoutMs);
+      return;
+    } catch (error) {
+      await recordPrepareStep("materialize-cache", "git-fallback-to-cp", {
+        message: error instanceof Error ? error.message : String(error),
+      });
+    }
+  }
+  await copyDirectory(source, target);
+}
+
+async function cloneCachedRepo(source: string, target: string, timeoutMs: number): Promise<void> {
+  await rm(target, { recursive: true, force: true });
+  await runCommand({
+    command: "git",
+    args: ["clone", "--shared", source, target],
+    cwd: path.dirname(target),
+    timeoutMs,
+  });
+}
+
+async function normalizeChangedTextFiles(repoDir: string): Promise<string[]> {
+  const changed = (await runCommand({
+    command: "git",
+    args: ["diff", "--name-only", "--diff-filter=ACMRT", "HEAD"],
+    cwd: repoDir,
+    timeoutMs: 60_000,
+    allowNonZero: true,
+  })).stdout.split(/\r?\n/).map((line) => line.trim()).filter(Boolean);
+  const normalized: string[] = [];
+  for (const relativePath of changed) {
+    const absolutePath = resolve(repoDir, relativePath);
+    assertInside(repoDir, absolutePath);
+    let content: Buffer;
+    try {
+      content = await readFile(absolutePath);
+    } catch {
+      continue;
+    }
+    if (content.includes(0) || !content.includes(13)) {
+      continue;
+    }
+    const next = content.toString("utf8").replace(/\r\n/g, "\n");
+    if (next !== content.toString("utf8")) {
+      await writeFile(absolutePath, next, "utf8");
+      normalized.push(relativePath);
+    }
+  }
+  return normalized;
 }
 
 async function copyDirectory(source: string, target: string): Promise<void> {

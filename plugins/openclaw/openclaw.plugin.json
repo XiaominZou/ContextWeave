@@ -4,6 +4,13 @@
   "description": "Delegates OpenClaw context assembly to the Context Platform daemon.",
   "version": "0.1.0",
   "kind": "context-engine",
+  "contracts": {
+    "tools": [
+      "platform_memory_search",
+      "platform_conversation_search",
+      "platform_canvas_read"
+    ]
+  },
   "uiHints": {
     "daemonUrl": {
       "label": "Daemon URL",
@@ -21,6 +28,10 @@
     "contextMode": {
       "label": "Context Mode",
       "help": "Choose whether the platform injects context alongside native messages or replaces prior runtime context with a platform-built view."
+    },
+    "systemPromptOverride": {
+      "label": "System Prompt Override",
+      "help": "Optional replacement for OpenClaw's default system identity prompt."
     }
   },
   "configSchema": {
@@ -42,6 +53,21 @@
       "contextMode": {
         "type": "string",
         "enum": ["inject", "replace"]
+      },
+      "enableTools": {
+        "type": "boolean"
+      },
+      "enableHookCapture": {
+        "type": "boolean"
+      },
+      "enableHookRecall": {
+        "type": "boolean"
+      },
+      "enableAgentEndFallback": {
+        "type": "boolean"
+      },
+      "systemPromptOverride": {
+        "type": "string"
       }
     }
   }

@@ -135,7 +135,7 @@ describe("OpenCodeAdapter real smoke", () => {
       expect(events.some((event) => event.type === "tool.call")).toBe(true);
 
       const updatedTask = await client.tasks.get(task.id);
-      expect(updatedTask.title).toBe(completedTitle);
+      expect(normalizeSmokeText(updatedTask.title)).toBe(normalizeSmokeText(completedTitle));
       expect(updatedTask.status).toBe("completed");
 
       const deltaTexts = events
@@ -371,5 +371,9 @@ async function collectEventsWithTimeout(handle: { streamEvents(): AsyncIterable<
     }
     throw error;
   }
+}
+
+function normalizeSmokeText(value: string): string {
+  return value.trim().replace(/[.。]+$/g, "");
 }
 

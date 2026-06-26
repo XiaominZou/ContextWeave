@@ -48,6 +48,8 @@ export interface OpenClawContextEngineAfterTurnParams {
   status?: string;
   error?: unknown;
   cancelled?: boolean;
+  originalUserText?: string;
+  originalUserMessageCount?: number;
 }
 
 export interface OpenClawContextEngineBridgeOptions {

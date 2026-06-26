@@ -11,6 +11,7 @@ const engineId = process.env.CTX_OPENCLAW_PLATFORM_ENGINE_ID || "ctx-platform";
 const daemonUrl = process.env.CTX_OPENCLAW_PLATFORM_DAEMON_URL || "http://127.0.0.1:4318";
 const contextMode = process.env.CTX_OPENCLAW_PLATFORM_CONTEXT_MODE === "replace" ? "replace" : "inject";
 const workspaceDir = getOpenClawProjectWorkspaceDir();
+const systemPromptOverride = trimString(process.env.CTX_OPENCLAW_SYSTEM_PROMPT_OVERRIDE);
 
 await mkdir(stateHome, { recursive: true });
 const existing = await loadConfig(configPath);
@@ -33,6 +34,7 @@ existing.plugins.entries[pluginId] = {
     engineId,
     contextMode,
     workspaceDir,
+    ...(systemPromptOverride ? { systemPromptOverride } : {}),
   },
 };
 existing.plugins.slots.contextEngine = engineId;
@@ -63,4 +65,8 @@ async function loadConfig(filePath) {
 
 function isRecord(value) {
   return typeof value === "object" && value !== null;
+}
+
+function trimString(value) {
+  return typeof value === "string" && value.trim() ? value.trim() : undefined;
 }

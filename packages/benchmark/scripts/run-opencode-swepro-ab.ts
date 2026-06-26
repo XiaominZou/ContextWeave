@@ -30,6 +30,8 @@ const output = await runOpenCodeSweProAB({
   resultsDir: args["results-dir"] ? resolve(args["results-dir"]) : resolve("results", benchmarkRunId),
   pluginPath: args["plugin-path"],
   contextMode: args["context-mode"] === "inject" ? "inject" : "replace",
+  replaceBehavior: readReplaceBehavior(args["replace-behavior"]),
+  daemonEnv: readEnvOverrides(args["daemon-env"]),
   usageProxy: args["usage-proxy"] !== "false",
   targetBaseUrl: args["target-base-url"],
 });
@@ -88,7 +90,7 @@ function formatSweProABReport(output: Awaited<ReturnType<typeof runOpenCodeSwePr
   const lines: string[] = [];
   lines.push(`# OpenCode SWE-Pro A/B ${output.benchmarkRunId}`);
   lines.push("");
-  lines.push("Variant | Runs | Resolved | Input Tokens | Output Tokens | Total Tokens | LLM Calls | Tool Calls");
+  lines.push("Variant | Runs | SWE Resolved | Input Tokens | Output Tokens | Total Tokens | LLM Calls | Tool Calls");
   lines.push("--- | --- | --- | --- | --- | --- | --- | ---");
   for (const summary of output.summary.variants) {
     lines.push([
@@ -103,18 +105,22 @@ function formatSweProABReport(output: Awaited<ReturnType<typeof runOpenCodeSwePr
     ].join(" | "));
   }
   lines.push("");
-  lines.push("Instance | Iteration | Variant | Resolved | Exit | Duration ms | Stdout | Stderr");
-  lines.push("--- | --- | --- | --- | --- | --- | --- | ---");
+  lines.push("Instance | Iteration | Variant | Command Resolved | SWE Resolved | Patch Bytes | Verifier | Exit | Duration ms | Stdout | Stderr | Prompt Artifacts");
+  lines.push("--- | --- | --- | --- | --- | ---: | --- | --- | --- | --- | --- | ---");
   for (const run of output.runs) {
     lines.push([
       run.instanceId,
       String(run.iteration),
       run.variant,
-      run.resolved ? "yes" : "no",
+      run.commandResolved ? "yes" : "no",
+      run.sweResolved ? "yes" : "no",
+      run.patchBytes === null ? "n/a" : String(run.patchBytes),
+      run.verifierStatus ?? "n/a",
       run.timedOut ? "timeout" : String(run.exitCode),
       String(run.durationMs),
       run.stdoutPath,
       run.stderrPath,
+      run.promptArtifactDir ?? "",
     ].join(" | "));
   }
   lines.push("");
@@ -157,6 +163,31 @@ function readVariants(value: string | undefined): OpenCodeSweVariant[] | undefin
     }
   }
   return variants as OpenCodeSweVariant[];
+}
+
+function readReplaceBehavior(value: string | undefined): "noop" | "tap" | "shadow" | "guarded" | "force" | "adaptive" | undefined {
+  if (!value) {
+    return undefined;
+  }
+  if (value !== "noop" && value !== "tap" && value !== "shadow" && value !== "guarded" && value !== "force" && value !== "adaptive") {
+    throw new Error(`Invalid --replace-behavior: ${value}. Expected noop, tap, shadow, guarded, force, or adaptive.`);
+  }
+  return value;
+}
+
+function readEnvOverrides(value: string | undefined): Record<string, string> | undefined {
+  if (!value) {
+    return undefined;
+  }
+  const env: Record<string, string> = {};
+  for (const pair of value.split(",")) {
+    const [key, ...rest] = pair.split("=");
+    if (!key?.trim() || rest.length === 0) {
+      throw new Error(`Invalid --daemon-env entry: ${pair}. Expected KEY=VALUE.`);
+    }
+    env[key.trim()] = rest.join("=").trim();
+  }
+  return env;
 }
 
 function readNumberArg(value: string | undefined): number | undefined {

@@ -143,11 +143,12 @@ export class OpenCodeAdapter implements AgentAdapter {
     };
     let cleanupOverlay: (() => Promise<void>) | undefined;
 
-    if (input.payload.configFileInjection && input.policy.context !== "native") {
+    if ((input.payload.configFileInjection && input.policy.context !== "native") || (input.payload.mcpServers?.length ?? 0) > 0) {
       const overlay = await prepareTransparentPluginOverlay({
-        platformContext: input.payload.configFileInjection,
-        policy: input.policy.context,
+        platformContext: input.policy.context !== "native" ? input.payload.configFileInjection ?? "" : "",
+        policy: input.policy.context === "replace" ? "replace" : "inject",
         env: childEnv,
+        mcpServers: input.payload.mcpServers,
       });
       childEnv = overlay.env;
       cleanupOverlay = overlay.cleanup;
