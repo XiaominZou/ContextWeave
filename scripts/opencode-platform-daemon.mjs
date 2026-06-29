@@ -27,6 +27,15 @@ import {
   isSearchLikeToolEvent,
   isWriteLikeToolEvent,
 } from "../packages/client/src/internal/opencode-tool-trajectory.ts";
+import {
+  chooseOpenCodeLoadingPolicy,
+  chooseOpenCodeReplaceStrategy,
+} from "../packages/client/src/internal/opencode-loading-policy.ts";
+import {
+  applyOpenCodeCoverageGate,
+  buildOpenCodePromptCoverage,
+  estimateSelectedMessageTokens,
+} from "../packages/client/src/internal/opencode-coverage-gate.ts";
 import { buildTaskCanvasProjection } from "../packages/client/src/internal/task-canvas.ts";
 import { buildSessionDerivedContext, SESSION_SUMMARY_METADATA_KEY } from "../packages/client/src/internal/session-derived-context.ts";
 import { buildSessionGraphIndex, buildTaskGraphIndex, SESSION_GRAPH_INDEX_METADATA_KEY, TASK_GRAPH_INDEX_METADATA_KEY } from "../packages/client/src/internal/session-graph.ts";
@@ -1210,411 +1219,29 @@ function buildPromptMessageDecision(messages, index, action) {
 }
 
 function buildBasicPromptCoverage(binding, messages, keepIndexes, droppedIndexes, context = {}) {
-  const keepSet = new Set(keepIndexes);
-  const droppedSet = new Set(droppedIndexes);
-  const toolRefs = toolResultRefsBySession.get(binding.sessionId) ?? [];
-  const evidenceRefs = Array.isArray(context.evidence) ? context.evidence : [];
-  const runSummaries = Array.isArray(context.runSummaries) ? context.runSummaries : [];
-  const memoryRecords = Array.isArray(context.memoryRecords) ? context.memoryRecords : [];
-  const activeCanvas = context.activeCanvas;
-  return messages.map((message) => {
-    const isPlatform = message.isPlatformContext || containsPlatformContextBlock(message.rawContent ?? message.content ?? "");
-    const isKept = keepSet.has(message.index);
-    const isDropped = droppedSet.has(message.index);
-    const toolCoverage = isDropped && !isPlatform && !isKept
-      ? findToolResultCoverageForMessage(message, toolRefs)
-      : undefined;
-    const evidenceCoverage = isDropped && !isPlatform && !isKept
-      ? findEvidenceCoverageForMessage(message, evidenceRefs)
-      : undefined;
-    const canvasCoverage = isDropped && !isPlatform && !isKept
-      ? findCanvasCoverageForMessage(message, activeCanvas)
-      : undefined;
-    const runSummaryCoverage = isDropped && !isPlatform && !isKept
-      ? findRunSummaryCoverageForMessage(message, runSummaries)
-      : undefined;
-    const memoryCoverage = isDropped && !isPlatform && !isKept
-      ? findMemoryCoverageForMessage(message, memoryRecords)
-      : undefined;
-    const coverageDecision = decideCoverageDropSafety(message, {
-      toolCoverage,
-      evidenceCoverage,
-      canvasCoverage,
-      runSummaryCoverage,
-      memoryCoverage,
-    });
-    const coveredBy = [];
-    if (isPlatform) {
-      coveredBy.push({ kind: "injection-filter", id: "platform-context-stripper", confidence: 1 });
-    } else if (isKept) {
-      coveredBy.push({ kind: "native-message", id: message.id, confidence: 1 });
-    } else {
-      if (toolCoverage) {
-        coveredBy.push({ kind: "tool-result-ref", id: toolCoverage.id, confidence: toolCoverage.confidence });
-      }
-      if (evidenceCoverage) {
-        coveredBy.push({ kind: "evidence-ref", id: evidenceCoverage.id, confidence: evidenceCoverage.confidence });
-      }
-      if (canvasCoverage) {
-        coveredBy.push({ kind: "canvas-node", id: canvasCoverage.id, confidence: canvasCoverage.confidence });
-      }
-      if (runSummaryCoverage) {
-        coveredBy.push({ kind: "run-summary", id: runSummaryCoverage.id, confidence: runSummaryCoverage.confidence });
-      }
-      if (memoryCoverage) {
-        coveredBy.push({ kind: "memory-record", id: memoryCoverage.id, confidence: memoryCoverage.confidence });
-      }
-    }
-    const hasStrongCoverage = coverageDecision.canDrop;
-    const hasCanvasOnlyCoverage = Boolean(canvasCoverage) && !hasStrongCoverage;
-    return {
-      nativeMessageId: message.id,
-      nativeMessageIndex: message.index,
-      coveredBy,
-      coverageStatus: isPlatform || isKept || hasStrongCoverage ? "covered" : hasCanvasOnlyCoverage ? "partial" : "uncovered",
-      canDrop: isPlatform || !isDropped || hasStrongCoverage,
-      reason: isPlatform
-        ? "message only contains platform-injected context and is safe to drop"
-        : isKept
-          ? "native message is preserved"
-          : coverageDecision.reason
-            ? coverageDecision.reason
-          : toolCoverage
-            ? `native tool output is covered by ${toolCoverage.id}`
-            : evidenceCoverage
-              ? `native message is covered by evidence ${evidenceCoverage.id}`
-              : runSummaryCoverage
-                ? `native message is covered by run summary ${runSummaryCoverage.id}`
-                : memoryCoverage
-                  ? `native message is covered by memory record ${memoryCoverage.id}`
-              : canvasCoverage
-                ? `native message is partially represented by active canvas ${canvasCoverage.id}`
-          : "native message was dropped by runtime selection without coverage proof",
-    };
+  return buildOpenCodePromptCoverage({
+    messages,
+    keepIndexes,
+    droppedIndexes,
+    toolResultRefs: toolResultRefsBySession.get(binding.sessionId) ?? [],
+    evidence: context.evidence,
+    runSummaries: context.runSummaries,
+    memoryRecords: context.memoryRecords,
+    activeCanvas: context.activeCanvas,
   });
 }
 
-function decideCoverageDropSafety(message, coverage) {
-  const threshold = requiredCoverageConfidence(message);
-  const toolOk = (coverage.toolCoverage?.confidence ?? 0) >= threshold.tool;
-  const evidenceOk = (coverage.evidenceCoverage?.confidence ?? 0) >= threshold.evidence;
-  const canvasOk = (coverage.canvasCoverage?.confidence ?? 0) >= threshold.canvas;
-  const runSummaryOk = (coverage.runSummaryCoverage?.confidence ?? 0) >= threshold.runSummary;
-  const memoryOk = (coverage.memoryCoverage?.confidence ?? 0) >= threshold.memory;
-  const text = `${message.content ?? ""}\n${message.rawContent ?? ""}`;
-  const isUserConstraint = message.role === "user" && /\b(do not|don't|must|never|keep|avoid|constraint|requirement)\b/i.test(text);
-  if (isUserConstraint) {
-    return {
-      canDrop: false,
-      reason: "user constraints require native preservation unless promoted to hard anchors",
-    };
-  }
-  if (message.role === "tool") {
-    if (toolOk && (evidenceOk || canvasOk || (coverage.toolCoverage?.confidence ?? 0) >= 0.7)) {
-      return {
-        canDrop: true,
-        reason: `native tool output is covered by ${coverage.toolCoverage?.id}`,
-      };
-    }
-    return {
-      canDrop: false,
-      reason: "tool output requires a ToolResultRef plus evidence or canvas coverage before deletion",
-    };
-  }
-  if (evidenceOk || toolOk || runSummaryOk || memoryOk) {
-    return {
-      canDrop: true,
-      reason: evidenceOk
-        ? `native message is covered by evidence ${coverage.evidenceCoverage?.id}`
-        : toolOk
-          ? `native message is covered by tool result ${coverage.toolCoverage?.id}`
-          : runSummaryOk
-            ? `native message is covered by run summary ${coverage.runSummaryCoverage?.id}`
-            : `native message is covered by memory record ${coverage.memoryCoverage?.id}`,
-    };
-  }
-  if (isLowRiskDroppableMessage(message)) {
-    return {
-      canDrop: true,
-      reason: "low-risk native history can be folded without explicit coverage proof",
-    };
-  }
-  return {
-    canDrop: false,
-    reason: canvasOk
-      ? `native message is only partially represented by active canvas ${coverage.canvasCoverage?.id}`
-      : undefined,
-  };
-}
-
-function isLowRiskDroppableMessage(message) {
-  const text = `${message.role ?? ""}\n${message.content ?? ""}\n${message.rawContent ?? ""}`;
-  const tokenEstimate = message.rawTokenEstimate ?? message.tokenEstimate ?? 0;
-  if (message.role === "tool" || message.role === "user") {
-    return false;
-  }
-  if (tokenEstimate >= 300) {
-    return false;
-  }
-  if (/\b(failed|failure|error|assertionerror|traceback|pytest|test_|exception)\b/i.test(text)) {
-    return false;
-  }
-  if (/\b(do not|don't|must|never|keep|avoid|constraint|requirement)\b/i.test(text)) {
-    return false;
-  }
-  return true;
-}
-
-function requiredCoverageConfidence(message) {
-  const text = `${message.content ?? ""}\n${message.rawContent ?? ""}`;
-  const tokenEstimate = message.rawTokenEstimate ?? message.tokenEstimate ?? 0;
-  const hasFailure = /\b(failed|failure|error|assertionerror|traceback|pytest|test_|exception)\b/i.test(text);
-  if (message.role === "tool") {
-    return { tool: 0.45, evidence: hasFailure ? 0.55 : 0.5, canvas: 0.45, runSummary: 0.65, memory: 0.7 };
-  }
-  if (hasFailure) {
-    return { tool: 0.6, evidence: 0.55, canvas: 0.55, runSummary: 0.65, memory: 0.7 };
-  }
-  if (tokenEstimate >= 300) {
-    return { tool: 0.5, evidence: 0.5, canvas: 0.5, runSummary: 0.55, memory: 0.6 };
-  }
-  return { tool: 0.45, evidence: 0.45, canvas: 0.45, runSummary: 0.5, memory: 0.55 };
-}
-
 function applyCoverageGate(input) {
-  const initialKeep = new Set(input.candidateKeepIndexes);
-  const candidateDropped = input.messages.map((message) => message.index).filter((index) => !initialKeep.has(index));
-  const initialCoverage = buildBasicPromptCoverage(
-    input.binding,
-    input.messages,
-    [...initialKeep],
-    candidateDropped,
-    input.coverageContext,
-  );
-  const restored = [];
-  const blocked = [];
-  let selectedTokens = estimateSelectedMessageTokens(input.messages, [...initialKeep]);
-  const tokenBudget = Number.isFinite(input.tokenBudget) && input.tokenBudget > 0 ? input.tokenBudget : Infinity;
-  for (const coverage of initialCoverage) {
-    if (!candidateDropped.includes(coverage.nativeMessageIndex)) {
-      continue;
-    }
-    const message = input.messages.find((candidate) => candidate.index === coverage.nativeMessageIndex);
-    if (!message || message.isPlatformContext) {
-      continue;
-    }
-    const risk = classifyDropRisk(message);
-    if (risk.risky && !coverage.canDrop) {
-      const messageTokens = message.rawTokenEstimate ?? message.tokenEstimate ?? 0;
-      const canFit = selectedTokens + messageTokens <= tokenBudget;
-      if (!risk.critical && !canFit) {
-        blocked.push({
-          index: message.index,
-          messageId: message.id,
-          reason: `${risk.reason}; not restored because it would exceed runtime token budget`,
-          tokenEstimate: messageTokens,
-        });
-        continue;
-      }
-      initialKeep.add(message.index);
-      selectedTokens += messageTokens;
-      restored.push({
-        index: message.index,
-        messageId: message.id,
-        reason: risk.reason,
-        tokenEstimate: messageTokens,
-      });
-    }
-  }
-  const keepIndexes = input.messages
-    .filter((message) => initialKeep.has(message.index) && message.content && !message.isPlatformContext)
-    .map((message) => message.index);
-  const keepSet = new Set(keepIndexes);
-  const droppedIndexes = input.messages.map((message) => message.index).filter((index) => !keepSet.has(index));
-  return {
-    keepIndexes,
-    droppedIndexes,
-    gate: {
-      restored,
-      restoredCount: restored.length,
-      blocked,
-      blockedCount: blocked.length,
-      mode: restored.length ? "coverage-gated" : "unchanged",
-    },
-  };
-}
-
-function classifyDropRisk(message) {
-  const tokenEstimate = message.rawTokenEstimate ?? message.tokenEstimate ?? 0;
-  const text = `${message.role ?? ""}\n${message.content ?? ""}\n${message.rawContent ?? ""}`;
-  if (message.role === "tool") {
-    return { risky: true, critical: true, reason: "uncovered tool output must be preserved" };
-  }
-  if (/\b(do not|don't|must|never|keep|avoid|constraint|requirement)\b/i.test(text)) {
-    return { risky: true, critical: true, reason: "uncovered user constraint must be preserved" };
-  }
-  if (tokenEstimate >= 300) {
-    return { risky: true, critical: false, reason: "uncovered long native message should be preserved when budget allows" };
-  }
-  if (/\b(failed|failure|error|assertionerror|traceback|pytest|test_|exception)\b/i.test(text)) {
-    return { risky: true, critical: false, reason: "uncovered failure or test evidence should be preserved when budget allows" };
-  }
-  return { risky: false, critical: false, reason: "low-risk uncovered message may be dropped" };
-}
-
-function estimateSelectedMessageTokens(messages, keepIndexes) {
-  const keepSet = new Set(keepIndexes);
-  return messages.reduce((sum, message) => (
-    keepSet.has(message.index) ? sum + (message.rawTokenEstimate ?? message.tokenEstimate ?? 0) : sum
-  ), 0);
-}
-
-function findToolResultCoverageForMessage(message, toolRefs) {
-  const text = `${message.id ?? ""}\n${message.role ?? ""}\n${message.content ?? ""}\n${message.rawContent ?? ""}`.toLowerCase();
-  if (!text.trim()) {
-    return undefined;
-  }
-  const candidates = [];
-  for (const ref of toolRefs) {
-    let score = 0;
-    const callId = String(ref.callId ?? "").toLowerCase();
-    if (callId && (text.includes(callId) || callId.includes(String(message.id ?? "").toLowerCase()))) {
-      score += message.role === "tool" ? 0.7 : 0.55;
-    }
-    if (ref.toolName && text.includes(String(ref.toolName).toLowerCase())) {
-      score += 0.15;
-    }
-    if (ref.command && text.includes(String(ref.command).toLowerCase())) {
-      score += 0.25;
-    }
-    const commandTokens = tokenizeRuntimeLike(ref.command ?? "");
-    const commandOverlap = [...commandTokens].filter((token) => token.length >= 4 && text.includes(token)).length;
-    if (commandOverlap > 0) {
-      score += Math.min(0.25, commandOverlap * 0.05);
-    }
-    for (const filePath of ref.filePaths ?? []) {
-      const normalized = String(filePath).toLowerCase();
-      if (normalized && text.includes(normalized)) {
-        score += 0.2;
-        continue;
-      }
-      const baseName = path.basename(normalized);
-      if (baseName && baseName.length >= 4 && text.includes(baseName)) {
-        score += 0.12;
-      }
-    }
-    const summaryTokens = tokenizeRuntimeLike(`${ref.inputSummary ?? ""} ${ref.outputSummary ?? ""}`);
-    const overlap = [...summaryTokens].filter((token) => token.length >= 4 && text.includes(token)).length;
-    score += Math.min(0.45, overlap * 0.045);
-    if (ref.status === "error" && /\b(failed|failure|error|assertionerror|traceback|pytest|test_|exception)\b/i.test(text)) {
-      score += 0.15;
-    }
-    if (message.role === "tool" && score > 0) {
-      score += 0.15;
-    }
-    if (score >= 0.45) {
-      candidates.push({ id: ref.id, confidence: Math.min(0.95, score) });
-    }
-  }
-  return candidates.sort((left, right) => right.confidence - left.confidence)[0];
-}
-
-function findEvidenceCoverageForMessage(message, evidenceRefs) {
-  const text = `${message.id ?? ""}\n${message.role ?? ""}\n${message.content ?? ""}\n${message.rawContent ?? ""}`;
-  if (!text.trim() || !Array.isArray(evidenceRefs) || evidenceRefs.length === 0) {
-    return undefined;
-  }
-  const candidates = [];
-  for (const evidence of evidenceRefs) {
-    if ((evidence.subject ?? evidence.sourceToolName) === "message") {
-      continue;
-    }
-    const evidenceText = [
-      evidence.claim,
-      evidence.kind,
-      evidence.source,
-      ...(Array.isArray(evidence.filePaths) ? evidence.filePaths : []),
-    ].filter(Boolean).join("\n");
-    const confidence = estimateTextCoverageConfidence(text, evidenceText);
-    if (confidence >= 0.5) {
-      candidates.push({ id: evidence.id, confidence });
-    }
-  }
-  return candidates.sort((left, right) => right.confidence - left.confidence)[0];
-}
-
-function findCanvasCoverageForMessage(message, activeCanvas) {
-  const text = `${message.id ?? ""}\n${message.role ?? ""}\n${message.content ?? ""}\n${message.rawContent ?? ""}`;
-  const nodes = Array.isArray(activeCanvas?.nodes) ? activeCanvas.nodes : [];
-  if (!text.trim() || nodes.length === 0) {
-    return undefined;
-  }
-  const candidates = [];
-  for (const node of nodes) {
-    const nodeText = [
-      node.label,
-      node.kind,
-      ...(Array.isArray(node.sourceRefs) ? node.sourceRefs : []),
-    ].filter(Boolean).join("\n");
-    const confidence = estimateTextCoverageConfidence(text, nodeText);
-    if (confidence >= 0.45) {
-      candidates.push({ id: `${activeCanvas.id}:${node.id}`, confidence: Math.min(0.8, confidence) });
-    }
-  }
-  return candidates.sort((left, right) => right.confidence - left.confidence)[0];
-}
-
-function findRunSummaryCoverageForMessage(message, runSummaries) {
-  const text = `${message.id ?? ""}\n${message.role ?? ""}\n${message.content ?? ""}\n${message.rawContent ?? ""}`;
-  if (!text.trim() || !Array.isArray(runSummaries) || runSummaries.length === 0) {
-    return undefined;
-  }
-  const candidates = [];
-  for (const summary of runSummaries) {
-    const summaryText = [summary.summary, summary.summaryText, summary.title, summary.turnId].filter(Boolean).join("\n");
-    const confidence = estimateTextCoverageConfidence(text, summaryText);
-    if (confidence >= 0.5) {
-      candidates.push({ id: summary.id, confidence });
-    }
-  }
-  return candidates.sort((left, right) => right.confidence - left.confidence)[0];
-}
-
-function findMemoryCoverageForMessage(message, memoryRecords) {
-  const text = `${message.id ?? ""}\n${message.role ?? ""}\n${message.content ?? ""}\n${message.rawContent ?? ""}`;
-  if (!text.trim() || !Array.isArray(memoryRecords) || memoryRecords.length === 0) {
-    return undefined;
-  }
-  const candidates = [];
-  for (const memory of memoryRecords) {
-    const memoryText = [memory.title, memory.summary, memory.content, memory.kind].filter(Boolean).join("\n");
-    const confidence = estimateTextCoverageConfidence(text, memoryText);
-    if (confidence >= 0.55) {
-      candidates.push({ id: memory.id, confidence });
-    }
-  }
-  return candidates.sort((left, right) => right.confidence - left.confidence)[0];
-}
-
-function estimateTextCoverageConfidence(text, referenceText) {
-  const textTokens = tokenizeRuntimeLike(text);
-  const refTokens = tokenizeRuntimeLike(referenceText);
-  const strongRefTokens = [...refTokens].filter((token) => token.length >= 4);
-  if (textTokens.size === 0 || strongRefTokens.length === 0) {
-    return 0;
-  }
-  let overlap = 0;
-  for (const token of strongRefTokens) {
-    if (textTokens.has(token)) {
-      overlap += 1;
-    }
-  }
-  const ratio = overlap / Math.min(Math.max(textTokens.size, 1), Math.max(strongRefTokens.length, 1));
-  const directBoost = String(referenceText).trim()
-    && String(text).toLowerCase().includes(String(referenceText).trim().toLowerCase().slice(0, 80))
-    ? 0.25
-    : 0;
-  return Math.min(0.95, ratio + directBoost);
+  return applyOpenCodeCoverageGate({
+    messages: input.messages,
+    candidateKeepIndexes: input.candidateKeepIndexes,
+    tokenBudget: input.tokenBudget,
+    toolResultRefs: toolResultRefsBySession.get(input.binding.sessionId) ?? [],
+    evidence: input.coverageContext?.evidence,
+    runSummaries: input.coverageContext?.runSummaries,
+    memoryRecords: input.coverageContext?.memoryRecords,
+    activeCanvas: input.coverageContext?.activeCanvas,
+  });
 }
 
 function archivePriorTurnSummary(sessionId, previousTurn, nextTurn, previousWorkingState, task, existingRunSummaries) {
@@ -2435,13 +2062,21 @@ async function selectPromptMessages(binding, messages, body, promptCall) {
     content: message.content,
     tokenEstimate: message.rawTokenEstimate ?? message.tokenEstimate,
   }));
-  const initialStrategy = chooseReplaceStrategy({
+  const initialStrategy = chooseOpenCodeReplaceStrategy({
     messages: candidateMessages,
     messageTokenEstimate,
     toolEvents,
     evidence,
     toolResultRefs,
     priorCallCount: (callRequestsBySession.get(binding.sessionId) ?? []).length,
+    config: {
+      totalTokenBudget: REPLACE_TOTAL_TOKEN_BUDGET,
+      messageTokenBudget: REPLACE_MESSAGE_TOKEN_BUDGET,
+      contextTokenBudget: REPLACE_CONTEXT_TOKEN_BUDGET,
+      minimalContextTokenBudget: REPLACE_MINIMAL_CONTEXT_TOKEN_BUDGET,
+      shrinkContextTokenBudget: REPLACE_SHRINK_CONTEXT_TOKEN_BUDGET,
+      shortHistoryTokenThreshold: REPLACE_SHORT_HISTORY_TOKEN_THRESHOLD,
+    },
   });
   const budget = Number.isFinite(initialStrategy.runtimeTokenBudget) && initialStrategy.runtimeTokenBudget > 0
     ? initialStrategy.runtimeTokenBudget
@@ -2541,7 +2176,7 @@ async function selectPromptMessages(binding, messages, body, promptCall) {
   const proposedUnsafeDropCount = proposedCoverage.filter((item) =>
     droppedIndexes.includes(item.nativeMessageIndex) && item.canDrop === false
   ).length;
-  const strategy = chooseLoadingPolicy({
+  const strategy = chooseOpenCodeLoadingPolicy({
     baseStrategy: initialStrategy,
     replaceBehavior,
     messages,
@@ -2551,6 +2186,10 @@ async function selectPromptMessages(binding, messages, body, promptCall) {
     coverage: proposedCoverage,
     toolResultRefs,
     activeCanvas,
+    config: {
+      minimalContextTokenBudget: REPLACE_MINIMAL_CONTEXT_TOKEN_BUDGET,
+      shrinkContextTokenBudget: REPLACE_SHRINK_CONTEXT_TOKEN_BUDGET,
+    },
   });
   const largeToolResultStats = summarizeLargeToolResultRefs(toolResultRefs);
   const earlyAdaptiveProfile = replaceBehavior === "adaptive" && ADAPTIVE_EARLY_PROFILE_SELECTOR
@@ -4305,162 +3944,6 @@ function chooseAdaptivePolicy(input) {
       preEditExploration,
     },
   };
-}
-
-function chooseReplaceStrategy(input) {
-  const totalTokenBudget = positiveNumber(REPLACE_TOTAL_TOKEN_BUDGET, 16000);
-  const defaultContextBudget = positiveNumber(REPLACE_CONTEXT_TOKEN_BUDGET, 4000);
-  const minimalContextBudget = positiveNumber(REPLACE_MINIMAL_CONTEXT_TOKEN_BUDGET, 800);
-  const shrinkContextBudget = positiveNumber(REPLACE_SHRINK_CONTEXT_TOKEN_BUDGET, 2500);
-  const shortHistoryThreshold = positiveNumber(REPLACE_SHORT_HISTORY_TOKEN_THRESHOLD, 6000);
-  const priorCallCount = Number.isFinite(input.priorCallCount) ? input.priorCallCount : 0;
-  const toolEvents = Array.isArray(input.toolEvents) ? input.toolEvents : [];
-  const toolResultRefs = Array.isArray(input.toolResultRefs) ? input.toolResultRefs : [];
-  const evidence = Array.isArray(input.evidence) ? input.evidence : [];
-  const recentToolEvents = toolEvents.slice(-10);
-  const recentWriteEvents = recentToolEvents.filter(isWriteLikeToolEvent).length;
-  const hasFailureSignal =
-    evidence.some((item) => item.kind === "failure")
-    || input.messages.some((message) => /\b(failed|failure|error|assertionerror|traceback|pytest|test_|exception)\b/i.test(message.content));
-  const uniqueToolCalls = new Set(toolEvents.map((event) => event.callId)).size;
-
-  let mode = "replace";
-  let contextTokenBudget = defaultContextBudget;
-
-  if (input.messageTokenEstimate <= shortHistoryThreshold && priorCallCount <= 2 && uniqueToolCalls < 4 && !hasFailureSignal) {
-    mode = "minimal";
-    contextTokenBudget = minimalContextBudget;
-  } else if (priorCallCount >= 4 && uniqueToolCalls >= 12 && recentWriteEvents === 0) {
-    mode = "shrink";
-    contextTokenBudget = shrinkContextBudget;
-  } else if (recentWriteEvents > 0 && hasFailureSignal) {
-    mode = "finish";
-    contextTokenBudget = Math.min(defaultContextBudget, 3000);
-  }
-
-  const runtimeTokenBudget = Math.max(
-    1,
-    Math.min(
-      positiveNumber(REPLACE_MESSAGE_TOKEN_BUDGET, 12000),
-      totalTokenBudget - contextTokenBudget,
-    ),
-  );
-
-  return {
-    mode,
-    policyMode: mode === "replace" ? "replace-covered" : mode,
-    totalTokenBudget,
-    runtimeTokenBudget,
-    contextTokenBudget,
-    messageTokenEstimate: input.messageTokenEstimate,
-    priorCallCount,
-    uniqueToolCalls,
-    toolResultRefCount: toolResultRefs.length,
-    recentWriteEvents,
-    hasFailureSignal,
-    reason: renderReplaceStrategyReason({
-      mode,
-      messageTokenEstimate: input.messageTokenEstimate,
-      priorCallCount,
-      uniqueToolCalls,
-      recentWriteEvents,
-      hasFailureSignal,
-    }),
-  };
-}
-
-function chooseLoadingPolicy(input) {
-  const base = input.baseStrategy;
-  const coverage = Array.isArray(input.coverage) ? input.coverage : [];
-  const droppedCoverage = coverage.filter((item) =>
-    input.messages.some((message) => message.index === item.nativeMessageIndex)
-    && item.coverageStatus === "covered"
-    && item.coveredBy?.some((source) => ["tool-result-ref", "evidence-ref", "injection-filter"].includes(source.kind))
-  );
-  const droppedIndexes = new Set(
-    coverage
-      .filter((item) => item.coverageStatus === "covered" && item.canDrop)
-      .map((item) => item.nativeMessageIndex),
-  );
-  const coveredDroppedTokens = input.messages.reduce((sum, message) => (
-    droppedIndexes.has(message.index) ? sum + (message.rawTokenEstimate ?? message.tokenEstimate ?? 0) : sum
-  ), 0);
-  const expectedSavingsBeforeInjection = Math.max(0, input.messageTokenEstimate - input.selectedTokenEstimate);
-  const coverageRatio = input.messageTokenEstimate > 0 ? coveredDroppedTokens / input.messageTokenEstimate : 0;
-  const toolResultRefCount = Array.isArray(input.toolResultRefs) ? input.toolResultRefs.length : 0;
-  const canvasFresh = Boolean(input.activeCanvas && input.activeCanvas.tokenEstimate > 0);
-  const restoredCount = input.coverageGate?.restoredCount ?? 0;
-  const blockedCount = input.coverageGate?.blockedCount ?? 0;
-
-  let policyMode = base.policyMode ?? base.mode;
-  let contextTokenBudget = base.contextTokenBudget;
-  let reason = base.reason;
-
-  if (blockedCount > 0 && input.messageTokenEstimate > base.totalTokenBudget) {
-    policyMode = "emergency-compress";
-    contextTokenBudget = Math.min(base.contextTokenBudget, positiveNumber(REPLACE_SHRINK_CONTEXT_TOKEN_BUDGET, 2500));
-    reason = "coverage gate blocked unsafe restore under token pressure; use emergency compression";
-  } else if (
-    input.replaceBehavior === "adaptive"
-    && base.mode !== "minimal"
-    && blockedCount === 0
-    && restoredCount === 0
-    && expectedSavingsBeforeInjection > Math.max(contextTokenBudget, 800)
-    && coverageRatio >= 0.08
-    && (toolResultRefCount > 0 || canvasFresh)
-  ) {
-    policyMode = "replace-evidence";
-    contextTokenBudget = Math.min(contextTokenBudget, 1200);
-    reason = "replace-evidence uses compact task canvas and selected tool evidence under token pressure";
-  } else if (toolResultRefCount > 0 && droppedCoverage.length > 0 && expectedSavingsBeforeInjection > contextTokenBudget) {
-    policyMode = "replace-covered";
-    reason = "covered tool-result refs provide positive expected token savings";
-  } else if (base.mode === "minimal" && expectedSavingsBeforeInjection <= contextTokenBudget && !canvasFresh) {
-    policyMode = "minimal";
-    contextTokenBudget = Math.min(contextTokenBudget, positiveNumber(REPLACE_MINIMAL_CONTEXT_TOKEN_BUDGET, 800));
-    reason = base.reason;
-  } else if (restoredCount > 0) {
-    policyMode = "guarded-replace";
-    reason = "coverage gate restored critical native messages; use guarded replacement";
-  }
-
-  const runtimeTokenBudget = Math.max(
-    1,
-    Math.min(
-      base.runtimeTokenBudget,
-      base.totalTokenBudget - contextTokenBudget,
-    ),
-  );
-
-  return {
-    ...base,
-    mode: policyMode === "replace-evidence"
-      ? "evidence-pack"
-      : policyMode === "replace-covered" || policyMode === "guarded-replace" ? "replace" : policyMode,
-    policyMode,
-    runtimeTokenBudget,
-    contextTokenBudget,
-    expectedSavingsBeforeInjection,
-    coverageRatio,
-    coveredDroppedTokens,
-    canvasFresh,
-    coverageGateRestoredCount: restoredCount,
-    coverageGateBlockedCount: blockedCount,
-    reason,
-  };
-}
-
-function renderReplaceStrategyReason(input) {
-  if (input.mode === "minimal") {
-    return `short early history (${input.messageTokenEstimate} tokens, ${input.priorCallCount} prior calls) uses minimal platform injection`;
-  }
-  if (input.mode === "shrink") {
-    return `tool-heavy exploration (${input.uniqueToolCalls} tool calls) without recent writes uses compact platform context`;
-  }
-  if (input.mode === "finish") {
-    return "recent writes plus failure signals use focused finishing context";
-  }
-  return "replace mode uses balanced runtime history and platform-loaded context";
 }
 
 function renderOpenCodeLoadedContext(input) {
