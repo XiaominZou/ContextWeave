@@ -36,6 +36,13 @@ import {
   buildOpenCodePromptCoverage,
   estimateSelectedMessageTokens,
 } from "../packages/client/src/internal/opencode-coverage-gate.ts";
+import {
+  adaptiveProfileSignalsFromTrajectory,
+  buildOpenCodeAdaptiveProgressHint,
+  buildOpenCodeAdaptiveTrajectoryStats,
+  chooseOpenCodeAdaptivePolicy,
+  evaluateOpenCodeAdaptiveRollback,
+} from "../packages/client/src/internal/opencode-adaptive-policy.ts";
 import { buildTaskCanvasProjection } from "../packages/client/src/internal/task-canvas.ts";
 import { buildSessionDerivedContext, SESSION_SUMMARY_METADATA_KEY } from "../packages/client/src/internal/session-derived-context.ts";
 import { buildSessionGraphIndex, buildTaskGraphIndex, SESSION_GRAPH_INDEX_METADATA_KEY, TASK_GRAPH_INDEX_METADATA_KEY } from "../packages/client/src/internal/session-graph.ts";
@@ -3357,79 +3364,16 @@ function evaluateRuntimeProfileGuard(input) {
 }
 
 function buildAdaptiveTrajectoryStats(sessionId, toolEvents) {
-  const selectionWindow = positiveNumber(ADAPTIVE_ROLLBACK_WINDOW, 6);
-  const adaptiveSelections = (promptSelectionsBySession.get(sessionId) ?? [])
-    .filter((selection) => selection.replaceBehavior === "adaptive");
-  const recentSelections = adaptiveSelections
-    .slice(-selectionWindow);
-  const allToolEvents = Array.isArray(toolEvents) ? toolEvents : [];
-  const latestWrite = [...allToolEvents].reverse().find(isWriteLikeToolEvent);
-  const latestWriteTime = latestWrite?.createdAt ? Date.parse(latestWrite.createdAt) : undefined;
-  const selectionsSinceLatestWrite = Number.isFinite(latestWriteTime)
-    ? adaptiveSelections.filter((selection) => Date.parse(selection.createdAt ?? "") > latestWriteTime)
-    : adaptiveSelections;
-  const recentToolEvents = (Array.isArray(toolEvents) ? toolEvents : [])
-    .slice(-positiveNumber(ADAPTIVE_ROLLBACK_NO_WRITE_TOOL_EVENTS, 8));
-  const health = buildTrajectoryHealth(toolEvents);
-  const dropOnlyCount = recentSelections.filter((selection) => selection.replaceStrategy?.policyMode === "drop-only").length;
-  const nativeCount = recentSelections.filter((selection) => selection.replaceStrategy?.policyMode === "adaptive-native").length;
-  const injectCount = recentSelections.filter((selection) => selection.replaceStrategy?.policyMode === "adaptive-inject").length;
-  const progressHintCount = recentSelections.filter((selection) => selection.replaceStrategy?.policyMode === "progress-hint").length;
-  const progressHintCountSinceWrite = selectionsSinceLatestWrite.filter((selection) =>
-    selection.replaceStrategy?.policyMode === "progress-hint"
-  ).length;
-  const recentWrites = recentToolEvents.filter(isWriteLikeToolEvent).length;
-  const recentErrors = recentToolEvents.filter((event) => event.isError).length;
-  const plannedNativeSavings = recentSelections.reduce(
-    (sum, selection) => sum + Math.max(0, selection.replaceStrategy?.plannedNativeSavings ?? 0),
-    0,
-  );
-  const plannedNetSavings = recentSelections.reduce(
-    (sum, selection) => sum + Math.max(0, selection.replaceStrategy?.plannedNetSavings ?? 0),
-    0,
-  );
-  const positiveNetSelectionCount = recentSelections.filter((selection) =>
-    (selection.replaceStrategy?.plannedNetSavings ?? 0) > positiveNumber(REPLACE_INJECT_MIN_NET_SAVINGS, 128)
-  ).length;
-  const nonMutatingSelectionCount = recentSelections.filter((selection) =>
-    ["native", "minimal", "adaptive-native"].includes(selection.replaceStrategy?.policyMode)
-    || (selection.droppedIndexes ?? []).length === 0 && (selection.injectedTokenEstimate ?? 0) === 0
-  ).length;
-  const messageTokenEstimate = recentSelections.reduce(
-    (sum, selection) => sum + Math.max(0, selection.messageTokenEstimate ?? 0),
-    0,
-  );
-  return {
-    selectionWindow,
-    recentSelectionCount: recentSelections.length,
-    recentToolEventCount: recentToolEvents.length,
-    dropOnlyCount,
-    nativeCount,
-    injectCount,
-    progressHintCount,
-    progressHintCountSinceWrite,
-    adaptiveSelectionCount: adaptiveSelections.length,
-    recentWrites,
-    recentErrors,
-    health,
-    plannedNativeSavings,
-    plannedNetSavings,
-    positiveNetSelectionCount,
-    nonMutatingSelectionCount,
-    messageTokenEstimate,
-  };
+  return buildOpenCodeAdaptiveTrajectoryStats({
+    selections: promptSelectionsBySession.get(sessionId) ?? [],
+    toolEvents,
+    config: adaptivePolicyConfig(),
+  });
 }
 
 function adaptiveProfileTrajectorySignals(sessionId, toolEvents) {
   const trajectory = buildAdaptiveTrajectoryStats(sessionId, toolEvents);
-  const health = trajectory.health ?? {};
-  return {
-    progressHintCount: trajectory.progressHintCount,
-    positiveNetSelectionCount: trajectory.positiveNetSelectionCount,
-    nonMutatingSelectionCount: trajectory.nonMutatingSelectionCount,
-    recentSelectionCount: trajectory.recentSelectionCount,
-    totalWriteLikeCount: health.totalWriteLikeCount ?? health.writeLikeCount ?? 0,
-  };
+  return adaptiveProfileSignalsFromTrajectory(trajectory);
 }
 
 function summarizeLargeToolResultRefs(toolResultRefs) {
@@ -3442,67 +3386,25 @@ function summarizeLargeToolResultRefs(toolResultRefs) {
   };
 }
 
+function adaptivePolicyConfig() {
+  return {
+    rollbackWindow: ADAPTIVE_ROLLBACK_WINDOW,
+    rollbackNoWriteToolEvents: ADAPTIVE_ROLLBACK_NO_WRITE_TOOL_EVENTS,
+    rollbackDropOnlyCount: ADAPTIVE_ROLLBACK_DROP_ONLY_COUNT,
+    stallMinSelections: ADAPTIVE_STALL_MIN_SELECTIONS,
+    progressHintMinCalls: ADAPTIVE_PROGRESS_HINT_MIN_CALLS,
+    progressHintMaxTokens: ADAPTIVE_PROGRESS_HINT_MAX_TOKENS,
+    progressHintMaxRecent: ADAPTIVE_PROGRESS_HINT_MAX_RECENT,
+    replaceInjectMinNetSavings: REPLACE_INJECT_MIN_NET_SAVINGS,
+    replaceMessageTokenBudget: REPLACE_MESSAGE_TOKEN_BUDGET,
+    adaptiveTransparentFirst: ADAPTIVE_TRANSPARENT_FIRST,
+    adaptiveTransparentTokenPressure: ADAPTIVE_TRANSPARENT_TOKEN_PRESSURE,
+    adaptiveTransparentMinNetSavings: ADAPTIVE_TRANSPARENT_MIN_NET_SAVINGS,
+  };
+}
+
 function evaluateAdaptiveRollback(trajectory) {
-  const dropOnlyThreshold = positiveNumber(ADAPTIVE_ROLLBACK_DROP_ONLY_COUNT, 3);
-  const toolEventThreshold = positiveNumber(ADAPTIVE_ROLLBACK_NO_WRITE_TOOL_EVENTS, 8);
-  const stallSelectionThreshold = positiveNumber(ADAPTIVE_STALL_MIN_SELECTIONS, 3);
-  const health = trajectory.health ?? {};
-  if (
-    trajectory.recentSelectionCount >= stallSelectionThreshold
-    && trajectory.recentToolEventCount >= toolEventThreshold
-    && trajectory.recentWrites === 0
-    && trajectory.recentErrors <= 1
-    && (health.pendingTodoCount > 0 || health.inProgressTodoCount > 0)
-    && health.writeLikeCount === 0
-    && health.readLikeCount + health.searchLikeCount >= Math.max(4, Math.floor(toolEventThreshold / 2))
-  ) {
-    return {
-      rollback: true,
-      hard: true,
-      reason: "adaptive rollback: exploration stalled with pending native tasks and no write progress",
-    };
-  }
-  if (
-    trajectory.dropOnlyCount >= dropOnlyThreshold
-    && trajectory.recentToolEventCount >= toolEventThreshold
-    && trajectory.recentWrites === 0
-    && trajectory.recentErrors <= 1
-  ) {
-    return {
-      rollback: true,
-      hard: false,
-      reason: "adaptive rollback: repeated drop-only selections without write progress",
-    };
-  }
-  if (
-    trajectory.dropOnlyCount >= dropOnlyThreshold + 1
-    && trajectory.messageTokenEstimate > 0
-    && trajectory.plannedNativeSavings / trajectory.messageTokenEstimate < 0.08
-  ) {
-    return {
-      rollback: true,
-      hard: false,
-      reason: "adaptive rollback: repeated low-yield drop-only pruning",
-    };
-  }
-  if (
-    trajectory.adaptiveSelectionCount >= Math.max(6, stallSelectionThreshold * 2)
-    && trajectory.recentSelectionCount >= stallSelectionThreshold
-    && trajectory.recentToolEventCount >= toolEventThreshold
-    && trajectory.recentWrites === 0
-    && trajectory.recentErrors <= 1
-    && trajectory.progressHintCount >= positiveNumber(ADAPTIVE_PROGRESS_HINT_MAX_RECENT, 2)
-    && trajectory.nonMutatingSelectionCount >= Math.max(trajectory.recentSelectionCount - 1, stallSelectionThreshold)
-    && trajectory.positiveNetSelectionCount === 0
-    && health.readLikeCount + health.searchLikeCount >= Math.max(4, Math.floor(toolEventThreshold / 2))
-  ) {
-    return {
-      rollback: true,
-      hard: true,
-      reason: "adaptive rollback: long non-mutating message trajectory without token-positive savings",
-    };
-  }
-  return { rollback: false, hard: false, reason: undefined };
+  return evaluateOpenCodeAdaptiveRollback(trajectory, adaptivePolicyConfig());
 }
 
 function updateAdaptivePolicyState(binding, selection, toolEvents) {
@@ -3531,88 +3433,16 @@ function updateAdaptivePolicyState(binding, selection, toolEvents) {
 }
 
 function buildAdaptiveProgressHint(input) {
-  const minCalls = positiveNumber(ADAPTIVE_PROGRESS_HINT_MIN_CALLS, 6);
-  const maxTokens = positiveNumber(ADAPTIVE_PROGRESS_HINT_MAX_TOKENS, 120);
-  const maxRecentHints = positiveNumber(ADAPTIVE_PROGRESS_HINT_MAX_RECENT, 2);
-  const health = input.trajectory?.health ?? {};
-  if (
-    !health.explorationStallRisk
-    || input.priorCallCount < minCalls
-    || health.writeLikeCount > 0
-    || health.commandLikeCount > 0
-  ) {
-    return undefined;
-  }
-  if ((input.trajectory?.progressHintCountSinceWrite ?? input.trajectory?.progressHintCount ?? 0) >= maxRecentHints) {
-    return {
-      text: "",
-      tokenEstimate: 0,
-      reason: "adaptive preserved native prompt after repeated progress hints without write progress",
-      maxTokens,
-      exhausted: true,
-      inspectedToolCount: Math.max(0, (health.readLikeCount ?? 0) + (health.searchLikeCount ?? 0)),
-    };
-  }
-  const inspected = Math.max(0, (health.readLikeCount ?? 0) + (health.searchLikeCount ?? 0));
-  const inspectedFiles = Array.isArray(health.inspectedFiles)
-    ? health.inspectedFiles.map((file) => compactPathForHint(file)).filter(Boolean).slice(-4)
-    : [];
-  const inspectedFilePart = inspectedFiles.length
-    ? ` Recent inspected files: ${inspectedFiles.join(", ")}.`
-    : "";
-  const filePart = Array.isArray(health.editedFiles) && health.editedFiles.length
-    ? ` Candidate files already touched: ${health.editedFiles.slice(0, 3).join(", ")}.`
-    : "";
-  const text = [
-    "[CTX_PROGRESS_HINT]",
-    `Recent trajectory is inspection-heavy: ${inspected} read/search tool results and no edit or verification command in the recent window.`,
-    `${inspectedFilePart}`,
-    "Choose the best candidate file now: make one focused edit or run one targeted verification before any more broad read/grep.",
-    "Keep the patch minimal; do not reformat or rewrite unrelated code.",
-    `${filePart}`,
-    "[/CTX_PROGRESS_HINT]",
-  ].filter((line) => line.trim()).join("\n");
-  const tokenEstimate = estimateTokens(text);
-  if (tokenEstimate > maxTokens) {
-    const compact = [
-      "[CTX_PROGRESS_HINT]",
-      inspectedFiles.length
-        ? `Inspection-heavy with no edit/test progress. Candidate files: ${inspectedFiles.slice(-3).join(", ")}. Prefer a focused edit or targeted verification.`
-        : "Inspection-heavy with no edit/test progress. Make one focused edit or targeted verification before more broad read/grep. Do not reformat unrelated code.",
-      "[/CTX_PROGRESS_HINT]",
-    ].join("\n");
-    return {
-      text: compact,
-      tokenEstimate: estimateTokens(compact),
-      reason: "adaptive injected a tiny progress hint for stalled exploration",
-      maxTokens,
-      inspectedToolCount: inspected,
-    };
-  }
-  return {
-    text,
-    tokenEstimate,
-    reason: "adaptive injected a tiny progress hint for stalled exploration",
-    maxTokens,
-    inspectedToolCount: inspected,
-  };
+  return buildOpenCodeAdaptiveProgressHint({
+    trajectory: input.trajectory,
+    priorCallCount: input.priorCallCount,
+    config: adaptivePolicyConfig(),
+  });
 }
 
 function chooseAdaptivePolicy(input) {
   const policyState = getAdaptivePolicyState(input.binding.sessionId);
   const trajectory = buildAdaptiveTrajectoryStats(input.binding.sessionId, input.toolEvents);
-  if (policyState.lockedNative) {
-    return {
-      action: "native",
-      reason: policyState.rollbackReason ?? "adaptive rollback active; preserving native OpenCode prompt",
-      scores: {
-        rollbackActive: true,
-        rollbackHard: true,
-        rollbackCount: policyState.rollbackCount ?? 0,
-        trajectory,
-      },
-    };
-  }
   const injectFuse = evaluateInjectFuse({
     loadingProfile: DEFAULT_CONTEXT_LOADING_PROFILE,
     sessionId: input.binding.sessionId,
@@ -3620,330 +3450,38 @@ function chooseAdaptivePolicy(input) {
     priorInjectTriggeredCount: 0,
     toolEvents: input.toolEvents,
   });
-  if (injectFuse.fused) {
-    return {
-      action: "native",
-      reason: `adaptive preserved native prompt because platform fuse is active: ${injectFuse.reason}`,
-      scores: {
-        rollbackActive: false,
-        fuseActive: true,
-        injectFuse,
-        trajectory,
-      },
-    };
-  }
-  const rollback = evaluateAdaptiveRollback(trajectory);
-  if (rollback.rollback) {
-    if (rollback.hard) {
-      const state = activateAdaptiveRollback(input.binding, rollback.reason, trajectory);
-      return {
-        action: "native",
-        reason: state.rollbackReason,
-        scores: {
-          rollbackActive: true,
-          rollbackHard: true,
-          rollbackCount: state.rollbackCount,
-          trajectory,
-        },
-      };
-    }
-    return {
-      action: "native",
-      reason: rollback.reason,
-      scores: {
-        rollbackActive: false,
-        rollbackSoft: true,
-        trajectory,
-      },
-    };
-  }
-  const coverage = Array.isArray(input.coverage) ? input.coverage : [];
-  const toolCoverageCount = coverage.filter((item) =>
-    item.coveredBy?.some((source) => source.kind === "tool-result-ref")
-  ).length;
-  const canvasCoverageCount = coverage.filter((item) =>
-    item.coveredBy?.some((source) => source.kind === "canvas-node")
-  ).length;
-  const recentToolEvents = (Array.isArray(input.toolEvents) ? input.toolEvents : []).slice(-12);
-  const recentWrites = recentToolEvents.filter(isWriteLikeToolEvent).length;
-  const recentErrors = recentToolEvents.filter((event) => event.isError).length;
-  const recentSelections = promptSelectionsBySession.get(input.binding.sessionId) ?? [];
-  const recentAdaptiveSelections = recentSelections
-    .filter((selection) => selection.replaceBehavior === "adaptive")
-    .slice(-6);
-  const repeatedDropOnly = recentAdaptiveSelections.filter((selection) => selection.replaceStrategy?.policyMode === "drop-only").length;
-  const repeatedInject = recentAdaptiveSelections.filter((selection) => selection.replaceStrategy?.policyMode === "adaptive-inject").length;
-  const restoredCount = input.coverageGate?.restoredCount ?? 0;
-  const blockedCount = input.coverageGate?.blockedCount ?? 0;
-  const budget = Number.isFinite(input.budget) && input.budget > 0 ? input.budget : positiveNumber(REPLACE_MESSAGE_TOKEN_BUDGET, 12000);
-  const tokenPressure = input.messageTokenEstimate / Math.max(1, budget);
-  const dynamicDropSavings = Math.max(96, Math.min(768, Math.round(input.messageTokenEstimate * 0.025)));
-  const dynamicInjectSavings = Math.max(
-    positiveNumber(REPLACE_INJECT_MIN_NET_SAVINGS, 128),
-    Math.min(1600, Math.round(input.messageTokenEstimate * 0.06)),
-  );
-  const evidenceDensity = toolCoverageCount + canvasCoverageCount + Math.min(4, input.toolResultRefs.length);
-  const earlyLowPressure = input.priorCallCount <= 2 && input.messageTokenEstimate < Math.min(6000, budget * 0.5);
-  const loopRisk = recentToolEvents.length >= 10 && recentWrites === 0 && recentErrors <= 1;
-  const restorationRisk = restoredCount >= 4;
-  const trajectoryRisk = earlyLowPressure || loopRisk || restorationRisk || repeatedInject >= 2;
-  const trajectoryHealth = trajectory.health ?? {};
-  const editChurnRisk = trajectoryHealth.editChurnRisk === true;
-  const preEditExploration = (trajectoryHealth.totalWriteLikeCount ?? 0) === 0
-    && (trajectoryHealth.readLikeCount ?? 0) + (trajectoryHealth.searchLikeCount ?? 0) >= 3;
-  const progressHint = buildAdaptiveProgressHint({
+  const decision = chooseOpenCodeAdaptivePolicy({
+    policyState,
     trajectory,
+    injectFuse,
+    selections: promptSelectionsBySession.get(input.binding.sessionId) ?? [],
+    coverage: input.coverage,
+    toolEvents: input.toolEvents,
+    toolResultRefs: input.toolResultRefs,
+    coverageGate: input.coverageGate,
+    proposedUnsafeDropCount: input.proposedUnsafeDropCount,
     priorCallCount: input.priorCallCount,
     messageTokenEstimate: input.messageTokenEstimate,
+    plannedNativeSavings: input.plannedNativeSavings,
+    plannedNetSavings: input.plannedNetSavings,
+    budget: input.budget,
+    config: adaptivePolicyConfig(),
   });
-  const postWriteConvergence =
-    (trajectoryHealth.totalWriteLikeCount ?? 0) > 0
-    && recentErrors === 0
-    && (recentWrites > 0 || (trajectoryHealth.commandLikeCount ?? 0) > 0);
-  const lowPressureLowYield =
-    tokenPressure < 0.45
-    && input.plannedNativeSavings < Math.max(dynamicDropSavings, 768)
-    && input.plannedNetSavings < dynamicInjectSavings;
-  const transparentFirstMinSavings = Math.max(
-    positiveNumber(ADAPTIVE_TRANSPARENT_MIN_NET_SAVINGS, 1600),
-    dynamicInjectSavings,
-  );
-  const transparentFirstPressure = positiveNumber(ADAPTIVE_TRANSPARENT_TOKEN_PRESSURE, 1);
-  const transparentFirstShouldPreserve =
-    ADAPTIVE_TRANSPARENT_FIRST
-    && (
-      tokenPressure < transparentFirstPressure
-      || input.plannedNetSavings < transparentFirstMinSavings
-      || evidenceDensity < 4
-    );
-
-  if (editChurnRisk) {
+  if (decision.shouldActivateRollback) {
+    const state = activateAdaptiveRollback(input.binding, decision.rollbackReason ?? decision.reason, trajectory);
     return {
-      action: "native",
-      reason: (input.proposedUnsafeDropCount > 0 || blockedCount > 0)
-        ? "adaptive preserved native prompt during repeated edit churn with unsafe coverage"
-        : "adaptive preserved native prompt during repeated edit churn",
+      ...decision,
+      reason: state.rollbackReason,
       scores: {
-        tokenPressure,
-        dynamicDropSavings,
-        dynamicInjectSavings,
-        evidenceDensity,
-        restoredCount,
-        blockedCount,
-        proposedUnsafeDropCount: input.proposedUnsafeDropCount,
-        trajectoryHealth,
+        ...decision.scores,
+        rollbackActive: true,
+        rollbackHard: true,
+        rollbackCount: state.rollbackCount,
+        trajectory,
       },
     };
   }
-  if (transparentFirstShouldPreserve) {
-    return {
-      action: "native",
-      reason: "adaptive transparent-first preserved native prompt because platform intervention was not high-pressure, high-evidence, and token-positive enough",
-      scores: {
-        tokenPressure,
-        transparentFirstPressure,
-        transparentFirstMinSavings,
-        dynamicDropSavings,
-        dynamicInjectSavings,
-        plannedNativeSavings: input.plannedNativeSavings,
-        plannedNetSavings: input.plannedNetSavings,
-        evidenceDensity,
-        trajectoryHealth,
-        transparentFirst: true,
-      },
-    };
-  }
-  if (postWriteConvergence && tokenPressure < 1.2) {
-    return {
-      action: "native",
-      reason: "adaptive preserved native prompt after write progress without new errors",
-      scores: {
-        tokenPressure,
-        dynamicDropSavings,
-        dynamicInjectSavings,
-        plannedNativeSavings: input.plannedNativeSavings,
-        plannedNetSavings: input.plannedNetSavings,
-        evidenceDensity,
-        recentWrites,
-        recentErrors,
-        trajectoryHealth,
-        postWriteConvergence,
-      },
-    };
-  }
-  if (progressHint) {
-    if (progressHint.exhausted) {
-      return {
-        action: "native",
-        reason: progressHint.reason,
-        scores: {
-          tokenPressure,
-          dynamicDropSavings,
-          dynamicInjectSavings,
-          evidenceDensity,
-          trajectoryHealth,
-          progressHintExhausted: true,
-        },
-      };
-    }
-    return {
-      action: "progress-hint",
-      reason: progressHint.reason,
-      progressHint,
-      scores: {
-        tokenPressure,
-        dynamicDropSavings,
-        dynamicInjectSavings,
-        evidenceDensity,
-        trajectoryHealth,
-      },
-    };
-  }
-  if (lowPressureLowYield) {
-    return {
-      action: "native",
-      reason: "adaptive preserved native prompt because low-pressure pruning had low expected token yield",
-      scores: {
-        tokenPressure,
-        dynamicDropSavings,
-        dynamicInjectSavings,
-        plannedNativeSavings: input.plannedNativeSavings,
-        plannedNetSavings: input.plannedNetSavings,
-        evidenceDensity,
-        trajectoryHealth,
-        lowPressureLowYield,
-      },
-    };
-  }
-  if (preEditExploration && tokenPressure < 1.15) {
-    return {
-      action: "native",
-      reason: "adaptive preserved native prompt before the first edit to keep exploration-to-edit continuity",
-      scores: {
-        tokenPressure,
-        dynamicDropSavings,
-        dynamicInjectSavings,
-        evidenceDensity,
-        restoredCount,
-        blockedCount,
-        proposedUnsafeDropCount: input.proposedUnsafeDropCount,
-        trajectoryHealth,
-        preEditExploration,
-      },
-    };
-  }
-  if (input.proposedUnsafeDropCount > 0 || blockedCount > 0) {
-    return {
-      action: "native",
-      reason: "adaptive preserved native prompt because coverage was unsafe or blocked",
-      scores: {
-        tokenPressure,
-        dynamicDropSavings,
-        dynamicInjectSavings,
-        evidenceDensity,
-        restoredCount,
-        blockedCount,
-      },
-    };
-  }
-  if (earlyLowPressure) {
-    return {
-      action: "native",
-      reason: "adaptive observed early low-pressure prompt without modifying OpenCode context",
-      scores: {
-        tokenPressure,
-        dynamicDropSavings,
-        dynamicInjectSavings,
-        evidenceDensity,
-        priorCallCount: input.priorCallCount,
-      },
-    };
-  }
-  if (input.plannedNativeSavings < dynamicDropSavings) {
-    return {
-      action: "native",
-      reason: "adaptive preserved native prompt because planned native savings were too small",
-      scores: {
-        tokenPressure,
-        dynamicDropSavings,
-        plannedNativeSavings: input.plannedNativeSavings,
-        evidenceDensity,
-      },
-    };
-  }
-  if (input.plannedNetSavings <= 0) {
-    if (preEditExploration && tokenPressure < 1.15) {
-      return {
-        action: "native",
-        reason: "adaptive preserved native prompt before the first edit to keep exploration-to-edit continuity",
-        scores: {
-          tokenPressure,
-          dynamicDropSavings,
-          dynamicInjectSavings,
-          plannedNativeSavings: input.plannedNativeSavings,
-          plannedNetSavings: input.plannedNetSavings,
-          evidenceDensity,
-          trajectoryHealth,
-        },
-      };
-    }
-    return {
-      action: "drop-only",
-      reason: "adaptive applied drop-only because injected context was not token-positive",
-      scores: {
-        tokenPressure,
-        dynamicDropSavings,
-        dynamicInjectSavings,
-        plannedNativeSavings: input.plannedNativeSavings,
-        plannedNetSavings: input.plannedNetSavings,
-        evidenceDensity,
-      },
-    };
-  }
-  if (
-    input.plannedNetSavings >= dynamicInjectSavings
-    && tokenPressure >= 0.45
-    && evidenceDensity >= 3
-    && !trajectoryRisk
-  ) {
-    return {
-      action: "inject",
-      reason: "adaptive injected compact platform context under high pressure with dense evidence coverage",
-      scores: {
-        tokenPressure,
-        dynamicDropSavings,
-        dynamicInjectSavings,
-        plannedNativeSavings: input.plannedNativeSavings,
-        plannedNetSavings: input.plannedNetSavings,
-        evidenceDensity,
-        recentWrites,
-        recentErrors,
-      },
-    };
-  }
-  return {
-    action: preEditExploration && tokenPressure < 1.15 ? "native" : "drop-only",
-    reason: preEditExploration && tokenPressure < 1.15
-      ? "adaptive preserved native prompt before the first edit to keep exploration-to-edit continuity"
-      : trajectoryRisk
-        ? "adaptive used drop-only because trajectory risk was elevated"
-        : "adaptive used drop-only because injected net savings or evidence density were insufficient",
-    scores: {
-      tokenPressure,
-      dynamicDropSavings,
-      dynamicInjectSavings,
-      plannedNativeSavings: input.plannedNativeSavings,
-      plannedNetSavings: input.plannedNetSavings,
-      evidenceDensity,
-      restoredCount,
-      recentWrites,
-      recentErrors,
-      repeatedDropOnly,
-      repeatedInject,
-      trajectoryRisk,
-      preEditExploration,
-    },
-  };
+  return decision;
 }
 
 function renderOpenCodeLoadedContext(input) {
