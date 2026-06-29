@@ -1,47 +1,28 @@
 import { spawn } from "node:child_process";
-import { mkdir, readFile, writeFile, rm } from "node:fs/promises";
+import { cp, mkdir, readFile, writeFile, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import path from "node:path";
 
 const repoRoot = process.cwd();
-const outputRoot = path.resolve(process.argv[2] || "D:/w/openclaw-opencode-cases-cleanid-rerun-20260622");
-const variant = process.argv[3] || "native-sanitized";
-const casesFile = process.argv[4] ? path.resolve(process.argv[4]) : undefined;
+const args = parseArgs(process.argv.slice(2));
+const outputRoot = path.resolve(args["output-root"] ?? "results/openclaw-swe-cases");
+const variant = args.variant ?? "native";
+const casesFile = args.cases ? path.resolve(args.cases) : undefined;
 const daemonUrl = process.env.CTX_OPENCLAW_PLATFORM_DAEMON_URL || "http://127.0.0.1:4318";
 const modelPrompt = "You are a coding agent working on a local software repository. Solve the user's issue by inspecting files, editing only what is necessary, and validating when practical. Keep responses concise.";
-const openClawPackageRoot = process.env.OPENCLAW_PACKAGE_ROOT || "C:/Users/zxm/AppData/Local/pnpm/global/5/.pnpm/openclaw@2026.3.11_@napi-rs_c033e850a23daa39c6c77b1f7a1e026f/node_modules/openclaw";
-const openClawCli = process.env.OPENCLAW_CLI_MJS || path.join(openClawPackageRoot, "openclaw.mjs");
-const openClawNodePath = [
-  path.join(openClawPackageRoot, "node_modules"),
-  path.dirname(openClawPackageRoot),
-  "C:/Users/zxm/AppData/Local/pnpm/global/5/.pnpm/node_modules",
-].join(";");
 
-const defaultCases = [
-  {
-    instanceId: "astropy__astropy-14309",
-    repoCache: "D:/sw/cache/astropy_astropy",
-    previousProblem: "D:/w/openclaw-opencode-cases-cleanid-20260622/platform/astropy__astropy-14309-e6b3d1a8a8/problem_statement.md",
-    previousRepo: "D:/w/openclaw-opencode-cases-cleanid-20260622/platform/astropy__astropy-14309-e6b3d1a8a8/repo",
-  },
-  {
-    instanceId: "pallets__flask-5014",
-    repoCache: "D:/sw/cache/pallets_flask",
-    previousProblem: "D:/w/openclaw-opencode-cases-cleanid-20260622/platform/pallets__flask-5014-a32d983268/problem_statement.md",
-    previousRepo: "D:/w/openclaw-opencode-cases-cleanid-20260622/platform/pallets__flask-5014-a32d983268/repo",
-  },
-  {
-    instanceId: "scikit-learn__scikit-learn-10297",
-    repoCache: "D:/sw/cache/scikit-learn_scikit-learn",
-    previousProblem: "D:/w/openclaw-opencode-cases-cleanid-20260622/platform/scikit-learn__scikit-learn-10297-1a06aca7a7/problem_statement.md",
-    previousRepo: "D:/w/openclaw-opencode-cases-cleanid-20260622/platform/scikit-learn__scikit-learn-10297-1a06aca7a7/repo",
-  },
-];
+if (!casesFile) {
+  throw new Error([
+    "Missing --cases <file>.",
+    "The cases file must be a JSON array with instanceId, repoCache, previousProblem, and optional previousRepo.",
+    "Example: node packages/benchmark/scripts/run-openclaw-swe-cases.mjs --cases ./cases/openclaw-swe.json --output-root ./results/openclaw-swe --variant platform",
+  ].join("\n"));
+}
 
-const cases = casesFile
-  ? JSON.parse(await readFile(casesFile, "utf8"))
-  : defaultCases;
+const openClawCli = resolveOpenClawCli(args);
+const openClawNodePath = resolveOpenClawNodePath(args);
+const cases = JSON.parse(await readFile(casesFile, "utf8"));
 if (!Array.isArray(cases) || cases.length === 0) {
   throw new Error("cases file must contain a non-empty JSON array");
 }
@@ -91,7 +72,7 @@ async function runCase(item) {
   ].join(" ");
   const env = {
     ...process.env,
-    NODE_PATH: process.env.NODE_PATH ? `${openClawNodePath};${process.env.NODE_PATH}` : openClawNodePath,
+    ...(openClawNodePath ? { NODE_PATH: process.env.NODE_PATH ? `${openClawNodePath}${path.delimiter}${process.env.NODE_PATH}` : openClawNodePath } : {}),
     HOME: homeDir,
     USERPROFILE: homeDir,
     OPENCLAW_STATE_DIR: stateDir,
@@ -231,15 +212,8 @@ async function gitOutput(args, cwd) {
 }
 
 async function copyTree(source, target) {
-  await mkdir(target, { recursive: true });
-  const result = await run("robocopy", [source, target, "/MIR", "/NFL", "/NDL", "/NJH", "/NJS", "/NP"], {
-    cwd: repoRoot,
-    timeoutMs: 900_000,
-    capture: true,
-  });
-  if (result.code > 7) {
-    throw new Error(`robocopy failed ${result.code}: ${result.stderr || result.stdout}`);
-  }
+  await rm(target, { recursive: true, force: true });
+  await cp(source, target, { recursive: true, force: true });
 }
 
 async function run(command, args, options) {
@@ -319,4 +293,58 @@ async function pickPort() {
     });
     server.on("error", rejectPromise);
   });
+}
+
+function parseArgs(argv) {
+  const result = {};
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index] ?? "";
+    if (!arg.startsWith("--")) {
+      continue;
+    }
+    const inline = arg.match(/^--([^=]+)=(.*)$/u);
+    if (inline) {
+      result[inline[1]] = inline[2] ?? "";
+      continue;
+    }
+    const key = arg.slice(2);
+    const next = argv[index + 1];
+    if (next && !next.startsWith("--")) {
+      result[key] = next;
+      index += 1;
+    } else {
+      result[key] = "true";
+    }
+  }
+  return result;
+}
+
+function resolveOpenClawCli(parsedArgs) {
+  if (parsedArgs["openclaw-cli"]) {
+    return path.resolve(parsedArgs["openclaw-cli"]);
+  }
+  if (process.env.OPENCLAW_CLI_MJS) {
+    return path.resolve(process.env.OPENCLAW_CLI_MJS);
+  }
+  if (process.env.OPENCLAW_PACKAGE_ROOT) {
+    return path.join(path.resolve(process.env.OPENCLAW_PACKAGE_ROOT), "openclaw.mjs");
+  }
+  throw new Error("Missing OpenClaw CLI. Set OPENCLAW_CLI_MJS, OPENCLAW_PACKAGE_ROOT, or pass --openclaw-cli <openclaw.mjs>.");
+}
+
+function resolveOpenClawNodePath(parsedArgs) {
+  if (parsedArgs["openclaw-node-path"]) {
+    return parsedArgs["openclaw-node-path"];
+  }
+  if (process.env.OPENCLAW_NODE_PATH) {
+    return process.env.OPENCLAW_NODE_PATH;
+  }
+  if (!process.env.OPENCLAW_PACKAGE_ROOT) {
+    return undefined;
+  }
+  const packageRoot = path.resolve(process.env.OPENCLAW_PACKAGE_ROOT);
+  return [
+    path.join(packageRoot, "node_modules"),
+    path.dirname(packageRoot),
+  ].join(path.delimiter);
 }
